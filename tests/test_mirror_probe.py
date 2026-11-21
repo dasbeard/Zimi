@@ -531,35 +531,32 @@ def test_a_mirror_that_cannot_resume_is_not_asked_again_after_a_pause(
 
 
 def test_a_probe_stopped_by_pause_stays_stopped_after_resume(download_mirrors, monkeypatch):
+    # A probe still waiting on its mirror when Pause ends the run lets go of
+    # it once the mirror speaks again, even if Resume has come meanwhile.
     import threading
     import time
 
     monkeypatch.setattr(mirrorrank, "PROBE_CAP_SECONDS", 30.0)
     mirrors = download_mirrors(countries=("us", "nl"))
-    for m in mirrors.mirrors:
-        m.chunk_delay = 0.3  # each probe is still reading when Pause comes
+    us, nl = mirrors.mirrors
+    us.stall_after = CHUNK  # its probe gets one chunk, then waits mid-read
     urls = [m.url for m in mirrors.mirrors]
     paused = {"on": False}
-    asked = []  # each time a probe asks whether to stop
-
-    def stop():
-        asked.append(1)
-        return paused["on"]
-
     t = threading.Thread(
-        target=mirrorrank.rank, args=(urls, 4 * PIECE), kwargs={"bytes_left": 10**12, "stop": stop}
+        target=mirrorrank.rank,
+        args=(urls, 16 * CHUNK),
+        kwargs={"bytes_left": 10**12, "stop": lambda: paused["on"]},
     )
     t.start()
-    assert wait_for(lambda: all(m.requests for m in mirrors.mirrors), timeout=5)
-    time.sleep(0.5)
+    assert wait_for(lambda: us.requests and nl.requests, timeout=5)
+    time.sleep(0.5)  # us's probe is waiting on the silent mirror
     paused["on"] = True  # Pause: the run ends
     t.join(5)
     assert not t.is_alive()
     paused["on"] = False  # Resume: a new run would start; this one is over
-    time.sleep(0.3)
-    before = len(asked)
-    time.sleep(1.5)
-    assert len(asked) == before, "the stopped run's probes read on after Resume"
+    us.chunk_delay = 0.2
+    us.stall_after = None  # the mirror speaks again
+    assert wait_for(lambda: us.abandoned == 1, timeout=6), "the stopped probe read on"
 
 
 def test_pausing_during_the_wait_before_the_retry_holds_the_retry(
