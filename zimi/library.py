@@ -3891,6 +3891,10 @@ def _download_from_url(dl, url, tmp_dest):
     )
     after_pause = False
     since_pause = 0
+
+    def a_pause_may_have_cut_it():
+        return after_pause and can_resume and not dl.get("cancelled")
+
     try:
         with open(tmp_dest, mode) as f:
             while not dl.get("cancelled"):
@@ -3918,7 +3922,7 @@ def _download_from_url(dl, url, tmp_dest):
                     time.sleep(delay)
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         resp.close()
-        if after_pause and can_resume and not dl.get("cancelled"):
+        if a_pause_may_have_cut_it():
             return _download_from_url(dl, url, tmp_dest)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     resp.close()
@@ -3927,7 +3931,7 @@ def _download_from_url(dl, url, tmp_dest):
     # Verify size
     if total > 0:
         actual = os.path.getsize(tmp_dest)
-        if actual < total and after_pause and can_resume:
+        if actual < total and a_pause_may_have_cut_it():
             return _download_from_url(dl, url, tmp_dest)  # resumes from the partial
         if actual != total:
             return (
