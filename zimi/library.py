@@ -4392,12 +4392,12 @@ def _rank_download_mirrors(dl):
         _wait_while_paused(dl)
         if dl.get("cancelled"):
             return dl["mirrors"]
-        stopped = []  # Cancel or Pause ended this probe
+        stopped = False  # Cancel or Pause ended this probe
 
         def stop():
-            if dl.get("cancelled") or dl.get("paused"):
-                stopped.append(True)
-            return bool(stopped)
+            nonlocal stopped
+            stopped = stopped or bool(dl.get("cancelled") or dl.get("paused"))
+            return stopped
 
         dl["probing"] = True
         try:
