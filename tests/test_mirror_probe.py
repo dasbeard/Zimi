@@ -762,3 +762,31 @@ def test_a_mirror_that_ignored_the_range_is_not_asked_again_though_it_says_it_ca
     assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
     with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
         assert f.read() == mirrors.body
+
+
+def test_a_pause_that_lands_after_the_probe_finished_does_not_probe_again(download_mirrors, monkeypatch):
+    # The probe told us what it measured; a Pause after it doesn't undo that.
+    # The real probe runs; the wrapper only lands the Pause the moment it
+    # returns, a window too narrow to hit from outside.
+    import time
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    real_rank = mirrorrank.rank
+    started, returned = [], []
+
+    def rank_then_pause(*a, **k):
+        ranked = real_rank(*a, **k)
+        if not returned:  # only the first probe; another must run unpaused
+            assert wait_for(lambda: started, timeout=5)
+            manage_post("/manage/pause", id=started[0])
+            returned.append(True)
+        return ranked
+
+    monkeypatch.setattr(mirrorrank, "rank", rank_then_pause)
+    dl_id = _start(mirrors)
+    started.append(dl_id)
+    assert wait_for(lambda: returned, timeout=10)
+    time.sleep(0.5)  # the download has seen the probe's result, paused
+    manage_post("/manage/resume", id=dl_id)
+    _finish(dl_id)
+    assert [m.requests.count(_PROBE) for m in mirrors.mirrors] == [1, 1]
