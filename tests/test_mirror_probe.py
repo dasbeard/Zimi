@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import zimi.library as lib  # noqa: E402
 import zimi.mirrorrank as mirrorrank  # noqa: E402
 from download_mirrors_fixture import (  # noqa: E402,F401
+    CHUNK,
     PIECE,
     download_mirrors,
     download_status,
@@ -594,3 +595,122 @@ def test_cancelling_while_the_last_try_fails_says_cancelled(download_mirrors, mo
     manage_post("/manage/cancel", id=dl_id)
     assert wait_for(lambda: download_status(dl_id)["done"], timeout=10)
     assert download_status(dl_id)["error"] == "Cancelled"
+
+
+def test_a_connection_that_went_silent_during_a_pause_is_asked_again_soon_after_resume(
+    download_mirrors, monkeypatch
+):
+    # A NAT timeout or a laptop's sleep can kill an idle connection with no
+    # reset ever arriving: the mirror is simply silent from then on.
+    import time
+
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = 0.3
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
+    manage_post("/manage/pause", id=dl_id)
+    time.sleep(1.5)  # the read in flight (64 KiB at 16 KiB / 0.3 s) lands; the download sits paused
+    us.stall_after = 0  # from here on the connection says nothing
+    manage_post("/manage/resume", id=dl_id)
+    assert wait_for(lambda: len(us.requests) == 2, timeout=6), "sat on the silent connection"
+    assert us.requests[1].startswith("bytes=") and us.requests[1] != "bytes=0-"
+    us.stall_after = None
+    us.chunk_delay = 0
+    row = _finish(dl_id)
+    assert nl.requests == [] and _active_host(row) == [us.host]
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
+
+
+def _pause_then_read_on(mirrors, dl_id):
+    """Pause once bytes flow, resume after 1.5 s, and wait until well more has
+    arrived since: the connection has shown it lived through the pause."""
+    import time
+
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
+    manage_post("/manage/pause", id=dl_id)
+    time.sleep(1.5)  # the read in flight lands; the download sits paused
+    at_resume = download_status(dl_id)["downloaded_bytes"]
+    manage_post("/manage/resume", id=dl_id)
+    assert wait_for(
+        lambda: download_status(dl_id)["downloaded_bytes"] >= at_resume + 6 * CHUNK, timeout=15
+    )
+
+
+def test_an_error_long_after_a_pause_moves_to_the_next_mirror(download_mirrors, monkeypatch):
+    # Only a connection a pause may have killed is asked again; once it has
+    # carried on for a while, an error is the mirror's own.
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = 0.3
+    dl_id = _start(mirrors)
+    _pause_then_read_on(mirrors, dl_id)
+    us.hang_up = True  # long after the pause, the mirror drops the download
+    _finish(dl_id)
+    assert len(us.requests) == 1, us.requests
+    assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
+
+
+def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
+    download_mirrors, monkeypatch
+):
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = 0.3
+    dl_id = _start(mirrors)
+    _pause_then_read_on(mirrors, dl_id)
+    total = len(mirrors.body)
+    assert wait_for(
+        lambda: download_status(dl_id)["downloaded_bytes"] >= total - 4 * CHUNK, timeout=15
+    )
+    us.chunk_delay = 1.0  # slower than the after-pause patience, still sending
+    row = _finish(dl_id)
+    assert len(us.requests) == 1 and nl.requests == [], (us.requests, nl.requests)
+    assert _active_host(row) == [us.host]
+
+
+def test_each_pause_starts_the_count_again(download_mirrors, monkeypatch):
+    # What arrived after an earlier pause proves nothing about a connection
+    # the latest pause left idle.
+    import time
+
+    from download_mirrors_fixture import fake_zim
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 24 * CHUNK)
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=16))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = 0.1
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
+
+    def pause_and_read_on(chunks):
+        manage_post("/manage/pause", id=dl_id)
+        time.sleep(0.6)  # the read in flight lands
+        at_resume = download_status(dl_id)["downloaded_bytes"]
+        manage_post("/manage/resume", id=dl_id)
+        assert wait_for(
+            lambda: download_status(dl_id)["downloaded_bytes"] >= at_resume + chunks * CHUNK,
+            timeout=15,
+        )
+
+    pause_and_read_on(18)  # short of the count since this pause
+    pause_and_read_on(10)  # short again, though past it counting both
+    us.hang_up = True
+    _finish(dl_id)
+    assert nl.requests == [], "the drop after the latest pause counted as the mirror's"
+    assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests

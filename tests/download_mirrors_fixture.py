@@ -15,7 +15,7 @@ Per mirror, a test can set:
     errors part-way),
   - `stall_after`: after this many bytes, go silent for a minute (a mirror
     still connected but no longer sending),
-  - `hang_up`: drop the connection before the next write; with
+  - `hang_up`: drop the connection before the next write, once; with
     `hang_up_abruptly`, as a reset rather than a clean close,
   - `no_range`: ignore Range and always send the whole file as a 200,
   - `fail_delay`: seconds to wait before a `fail_status` answer,
@@ -81,7 +81,7 @@ class FakeMirror:
         self.fail_first = 0
         self.drop_after = None
         self.stall_after = None
-        self.hang_up = False  # drop the connection before the next write
+        self.hang_up = False  # drop the connection before the next write (once)
         self.hang_up_abruptly = False  # with hang_up: a reset, not a clean close
         self.no_range = False  # ignore Range: always the whole file, as a 200
         self.fail_delay = 0.0  # seconds to wait before a fail_status answer
@@ -145,14 +145,14 @@ class FakeMirror:
                             and not mirror.hang_up
                         ):
                             time.sleep(0.05)  # until the test lifts the stall
-                        if mirror.hang_up and mirror.hang_up_abruptly:
-                            # An abrupt drop: the reader sees a reset, not an end.
-                            self.connection.setsockopt(
-                                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
-                            )
-                            self.connection.close()
-                            return
                         if mirror.hang_up:
+                            mirror.hang_up = False  # once: a later request is served
+                            if mirror.hang_up_abruptly:
+                                # An abrupt drop: the reader sees a reset, not an end.
+                                self.connection.setsockopt(
+                                    socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                                )
+                                self.connection.close()
                             return  # the mirror drops the connection mid-file
                         chunk = data[pos : min(pos + CHUNK, stop + 1)]
                         self.wfile.write(chunk)

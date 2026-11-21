@@ -3753,6 +3753,18 @@ def _checksum_ok(dl, path):
 # passing error to pass.
 MIRROR_RETRY_WAIT_SECONDS = 5.0
 
+# After a pause, how long a read may wait before the connection counts as
+# dead: one a pause left idle can die without a word (a NAT timeout, a
+# laptop's sleep), and the usual timeout would sit on it for ten minutes.
+PAUSED_READ_TIMEOUT_SECONDS = 30.0
+
+# A connection counts as having lived through a pause once this much has
+# arrived since: more than any socket buffer holds, so it is not just bytes
+# sent before the mirror hung up. Until then its errors are the pause's.
+PAUSE_SURVIVED_BYTES = 8 * 1024 * 1024
+
+DOWNLOAD_READ_TIMEOUT_SECONDS = 600
+
 
 def _wait_while_paused(dl):
     """Hold while `dl` is paused (and not cancelled); whether it held at all."""
@@ -3768,6 +3780,14 @@ def _wait_unless_cancelled(dl, seconds):
     deadline = time.monotonic() + seconds
     while not dl.get("cancelled") and time.monotonic() < deadline:
         time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+
+
+def _set_read_timeout(resp, seconds):
+    """How long each read on `resp` may wait from now on. urllib has no public
+    way to change it once open; a response of another shape keeps its own."""
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is not None:
+        sock.settimeout(seconds)
 
 
 def _download_from_url(dl, url, tmp_dest):
@@ -3795,7 +3815,7 @@ def _download_from_url(dl, url, tmp_dest):
         if dl.get("_source") == "peer":
             # Peer pulls are plain HTTP to a LAN IP literal; refuse redirects
             # so a peer can't bounce us off-LAN. No SSL context needed.
-            resp = _NO_REDIRECT_OPENER.open(req, timeout=600)
+            resp = _NO_REDIRECT_OPENER.open(req, timeout=DOWNLOAD_READ_TIMEOUT_SECONDS)
         elif dl.get("_public_only"):
             from zimi import netguard as _ng
 
@@ -3804,9 +3824,9 @@ def _download_from_url(dl, url, tmp_dest):
                 _PublicOnlyHTTPHandler(),
                 _PublicOnlyHTTPSHandler(context=_srv.SSL_CTX),
             )
-            resp = opener.open(req, timeout=600)
+            resp = opener.open(req, timeout=DOWNLOAD_READ_TIMEOUT_SECONDS)
         else:
-            resp = urllib.request.urlopen(req, timeout=600, context=_srv.SSL_CTX)
+            resp = urllib.request.urlopen(req, timeout=DOWNLOAD_READ_TIMEOUT_SECONDS, context=_srv.SSL_CTX)
     except urllib.error.HTTPError as e:
         if e.code == 416 and existing_size > 0:
             # Range not satisfiable — file already complete
@@ -3858,19 +3878,23 @@ def _download_from_url(dl, url, tmp_dest):
         dl["downloaded_bytes"] = 0  # reset: mirror doesn't support resume
         existing_size = 0
         mode = "wb"
-    # A mirror may drop a connection a pause left idle. When this one can
-    # resume (it answered a Range, or says it takes them), a connection that
-    # broke after a pause asks it again for the rest, rather than count that
-    # as its failure; one still open just reads on.
+    # A mirror may drop a connection a pause left idle, loudly or in silence.
+    # When this one can resume (it answered a Range, or says it takes them), a
+    # connection that breaks or goes quiet after a pause asks it again for the
+    # rest, rather than count that as its failure; one still open just reads
+    # on. Once it has carried on for a while, its errors are its own again.
     can_resume = mode == "ab" or resp.headers.get("Accept-Ranges", "").lower() == "bytes"
-    was_paused = False
+    after_pause = False
+    since_pause = 0
     try:
         with open(tmp_dest, mode) as f:
             while not dl.get("cancelled"):
                 # Pause = freeze the read loop without releasing the slot. The
                 # user can pause some active downloads to give bandwidth to
                 # another.
-                was_paused = _wait_while_paused(dl) or was_paused
+                if _wait_while_paused(dl):
+                    after_pause, since_pause = True, 0
+                    _set_read_timeout(resp, PAUSED_READ_TIMEOUT_SECONDS)
                 if dl.get("cancelled"):
                     break
                 chunk = resp.read(65536)
@@ -3878,13 +3902,18 @@ def _download_from_url(dl, url, tmp_dest):
                     break
                 f.write(chunk)
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
+                if after_pause:
+                    since_pause += len(chunk)
+                    if since_pause >= PAUSE_SURVIVED_BYTES:
+                        after_pause = False
+                        _set_read_timeout(resp, DOWNLOAD_READ_TIMEOUT_SECONDS)
                 # Global download-speed cap (shared across all HTTP pulls).
                 delay = _download_throttle.consume(len(chunk), _download_rate_bps())
                 if delay > 0:
                     time.sleep(delay)
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         resp.close()
-        if was_paused and can_resume and not dl.get("cancelled"):
+        if after_pause and can_resume and not dl.get("cancelled"):
             return _download_from_url(dl, url, tmp_dest)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     resp.close()
@@ -3893,7 +3922,7 @@ def _download_from_url(dl, url, tmp_dest):
     # Verify size
     if total > 0:
         actual = os.path.getsize(tmp_dest)
-        if actual < total and was_paused and can_resume:
+        if actual < total and after_pause and can_resume:
             return _download_from_url(dl, url, tmp_dest)  # resumes from the partial
         if actual != total:
             return (
