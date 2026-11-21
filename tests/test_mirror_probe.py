@@ -335,12 +335,10 @@ def test_a_download_with_one_download_mirror_is_not_probed(download_mirrors):
     assert _probes(mirrors) == []
 
 
-@pytest.mark.parametrize("hang_up", [True, "reset"])
+@pytest.mark.parametrize("abruptly", [False, True])
 def test_a_mirror_that_dropped_a_paused_download_carries_on_after_resume(
-    download_mirrors, monkeypatch, hang_up
+    download_mirrors, monkeypatch, abruptly
 ):
-    import time
-
     import zimi.server as srv
 
     # A paused download leaves its connection idle; a mirror may drop it.
@@ -349,14 +347,7 @@ def test_a_mirror_that_dropped_a_paused_download_carries_on_after_resume(
     us, nl = mirrors.mirrors
     us.chunk_delay = 0.3
     dl_id = _start(mirrors)
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
-    manage_post("/manage/pause", id=dl_id)
-    time.sleep(0.5)  # the read in flight lands; the download sits paused
-    us.hang_up = hang_up
-    time.sleep(0.5)  # the mirror notices at its next write, and hangs up
-    us.hang_up = False
-    us.chunk_delay = 0
-    manage_post("/manage/resume", id=dl_id)
+    _pause_mid_file(mirrors, dl_id, 0.5, hang_up=True, abruptly=abruptly)
     row = _finish(dl_id)
     assert nl.requests == [], "the paused download left a mirror that was fine"
     assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests
@@ -488,17 +479,17 @@ def test_cancelling_during_the_wait_before_the_retry_ends_it_at_once(
     assert len(mirrors.mirrors[0].requests) == 1
 
 
-def _pause_mid_file(mirrors, dl_id, seconds, hang_up=False):
+def _pause_mid_file(mirrors, dl_id, seconds, hang_up=False, abruptly=False):
     """Pause once bytes are flowing, for `seconds`; the first mirror may hang up meanwhile."""
     import time
 
     us = mirrors.mirrors[0]
     assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
     manage_post("/manage/pause", id=dl_id)
-    time.sleep(0.5)
-    us.hang_up = hang_up
-    time.sleep(seconds)
-    us.hang_up = False
+    time.sleep(0.5)  # the read in flight lands; the download sits paused
+    us.hang_up, us.hang_up_abruptly = hang_up, abruptly
+    time.sleep(seconds)  # the mirror notices at its next write, and hangs up
+    us.hang_up = us.hang_up_abruptly = False
     us.chunk_delay = 0
     manage_post("/manage/resume", id=dl_id)
 
@@ -515,9 +506,9 @@ def test_a_long_pause_on_a_connection_still_open_reads_on(download_mirrors, monk
     assert nl.requests == [] and _active_host(row) == [us.host]
 
 
-@pytest.mark.parametrize("hang_up", [True, "reset"])
+@pytest.mark.parametrize("abruptly", [False, True])
 def test_a_mirror_that_cannot_resume_is_not_asked_again_after_a_pause(
-    download_mirrors, monkeypatch, hang_up
+    download_mirrors, monkeypatch, abruptly
 ):
     # Asked for the rest, it would send the whole file and the partial
     # would be thrown away; the next mirror takes over from the partial.
@@ -529,7 +520,7 @@ def test_a_mirror_that_cannot_resume_is_not_asked_again_after_a_pause(
     us.no_range = True
     us.chunk_delay = 0.3
     dl_id = _start(mirrors)
-    _pause_mid_file(mirrors, dl_id, 6.0, hang_up=hang_up)
+    _pause_mid_file(mirrors, dl_id, 6.0, hang_up=True, abruptly=abruptly)
     _finish(dl_id)
     assert len(us.requests) == 1, us.requests
     assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
