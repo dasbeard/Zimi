@@ -3834,6 +3834,7 @@ def _download_from_url(dl, url, tmp_dest):
         return False, f"HTTP {e.code} from {urlparse(url).hostname}"
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         return False, f"{type(e).__name__} from {urlparse(url).hostname}: {e}"
+    ignored_range = False  # a Range was sent and the whole file came back
     if resp.status == 206:
         content_range = resp.headers.get("Content-Range", "")
         try:
@@ -3876,14 +3877,18 @@ def _download_from_url(dl, url, tmp_dest):
         total = int(resp.headers.get("Content-Length", 0))
         dl["total_bytes"] = total
         dl["downloaded_bytes"] = 0  # reset: mirror doesn't support resume
+        ignored_range = existing_size > 0
         existing_size = 0
         mode = "wb"
     # A mirror may drop a connection a pause left idle, loudly or in silence.
-    # When this one can resume (it answered a Range, or says it takes them), a
+    # When this one can resume (it answered a Range, or says it takes them and
+    # was not just shown ignoring one), a
     # connection that breaks or goes quiet after a pause asks it again for the
     # rest, rather than count that as its failure; one still open just reads
     # on. Once it has carried on for a while, its errors are its own again.
-    can_resume = mode == "ab" or resp.headers.get("Accept-Ranges", "").lower() == "bytes"
+    can_resume = mode == "ab" or (
+        not ignored_range and resp.headers.get("Accept-Ranges", "").lower() == "bytes"
+    )
     after_pause = False
     since_pause = 0
     try:

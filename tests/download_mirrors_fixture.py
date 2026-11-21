@@ -18,6 +18,8 @@ Per mirror, a test can set:
   - `hang_up`: drop the connection before the next write, once; with
     `hang_up_abruptly`, as a reset rather than a clean close,
   - `no_range`: ignore Range and always send the whole file as a 200,
+  - `advertise_ranges` (on by default): send `Accept-Ranges: bytes`,
+    whether or not the mirror honours Range,
   - `fail_delay`: seconds to wait before a `fail_status` answer,
 and read `requests`: the Range header of every request it received.
 
@@ -84,6 +86,7 @@ class FakeMirror:
         self.hang_up = False  # drop the connection before the next write (once)
         self.hang_up_abruptly = False  # with hang_up: a reset, not a clean close
         self.no_range = False  # ignore Range: always the whole file, as a 200
+        self.advertise_ranges = True  # send Accept-Ranges: bytes, true or not
         self.fail_delay = 0.0  # seconds to wait before a fail_status answer
         self.meta4 = None  # bytes served at <file>.meta4, set by the fixture
         self.requests = []
@@ -128,7 +131,7 @@ class FakeMirror:
                 else:
                     self.send_response(200)
                 self.send_header("Content-Length", str(end - start + 1))
-                if not mirror.no_range:
+                if mirror.advertise_ranges:
                     self.send_header("Accept-Ranges", "bytes")
                 self.end_headers()
                 try:

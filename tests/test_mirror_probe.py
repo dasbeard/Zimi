@@ -519,6 +519,7 @@ def test_a_mirror_that_cannot_resume_is_not_asked_again_after_a_pause(
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     us.no_range = True
+    us.advertise_ranges = False
     us.chunk_delay = 0.3
     dl_id = _start(mirrors)
     _pause_mid_file(mirrors, dl_id, 6.0, hang_up=True, abruptly=abruptly)
@@ -714,3 +715,53 @@ def test_each_pause_starts_the_count_again(download_mirrors, monkeypatch):
     _finish(dl_id)
     assert nl.requests == [], "the drop after the latest pause counted as the mirror's"
     assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests
+
+
+def _partial_on_disk(mirrors, pieces=2):
+    import zimi.server as srv
+
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp"), "wb") as f:
+        f.write(mirrors.body[: pieces * PIECE])
+
+
+def test_a_mirror_that_resumed_the_partial_is_asked_again_after_a_pause_without_saying_it_can(
+    download_mirrors, monkeypatch
+):
+    # It answered the Range with 206: that shows it resumes, header or not.
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.advertise_ranges = False
+    us.chunk_delay = 0.3
+    _partial_on_disk(mirrors)
+    dl_id = _start(mirrors)
+    _pause_mid_file(mirrors, dl_id, 0.5, hang_up=True)
+    _finish(dl_id)
+    assert nl.requests == [], "the paused download left a mirror that resumes"
+    assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
+
+
+def test_a_mirror_that_ignored_the_range_is_not_asked_again_though_it_says_it_can(
+    download_mirrors, monkeypatch
+):
+    # Asked for the rest, it sent the whole file: asking again after a pause
+    # would throw the partial away, whatever its Accept-Ranges says.
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.no_range = True  # advertise_ranges stays on
+    us.chunk_delay = 0.3
+    _partial_on_disk(mirrors)
+    dl_id = _start(mirrors)
+    _pause_mid_file(mirrors, dl_id, 0.5, hang_up=True)
+    _finish(dl_id)
+    assert len(us.requests) == 1, us.requests
+    assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
