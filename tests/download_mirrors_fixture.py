@@ -21,8 +21,9 @@ Per mirror, a test can set:
   - `advertise_ranges` (on by default): send `Accept-Ranges: bytes`,
     whether or not the mirror honours Range,
   - `fail_delay`: seconds to wait before a `fail_status` answer,
-and read `requests` (the Range header of every request it received) and
-`abandoned` (how many replies the reader hung up on before their end).
+and read `requests` (the Range header of every request it received),
+`abandoned` (how many replies the reader hung up on before their end) and
+`sent` (bytes written on the latest reply).
 
 The certificate is self-signed and made with the `openssl` command, so the
 engine's real TLS path is used; a machine without `openssl` skips.
@@ -92,6 +93,7 @@ class FakeMirror:
         self.meta4 = None  # bytes served at <file>.meta4, set by the fixture
         self.requests = []
         self.abandoned = 0  # replies the reader hung up on before their end
+        self.sent = 0  # bytes written on the latest reply
         mirror = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -139,6 +141,7 @@ class FakeMirror:
                 try:
                     pos = start
                     stop = end
+                    mirror.sent = 0
                     if mirror.drop_after is not None:
                         stop = min(end, start + mirror.drop_after - 1)
                     while pos <= stop:
@@ -163,6 +166,7 @@ class FakeMirror:
                         self.wfile.write(chunk)
                         self.wfile.flush()
                         pos += len(chunk)
+                        mirror.sent = pos - start
                         if mirror.chunk_delay:
                             time.sleep(mirror.chunk_delay)
                 except (BrokenPipeError, ConnectionResetError, ssl.SSLError):

@@ -483,22 +483,36 @@ def test_cancelling_during_the_wait_before_the_retry_ends_it_at_once(
 READ = 65536  # what the download asks of the connection at a time
 
 
-def _pause_between_reads(mirror, dl_id, reads=2):
-    """Pause a fresh download while its read loop is holding, not mid-read.
+def _pause_between_reads(mirror, dl_id):
+    """Pause a download while its read loop is holding, not mid-read.
 
-    The mirror stops at a read boundary; Pause comes while the next read
-    waits; one more read is let through, so that read lands and the loop
-    meets the pause. The mirror is then silent until the test changes
-    `stall_after`. Needs a quick `chunk_delay`.
+    The mirror stops at a read boundary past what it has sent; Pause comes
+    while the next read waits; one more read is let through, so that read
+    lands and the loop meets the pause. The mirror is then silent until the
+    test changes `stall_after`. For a download whose reply started at byte 0,
+    with a quick `chunk_delay`.
     """
     import time
 
-    mirror.stall_after = reads * READ
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == reads * READ)
+    stop = (mirror.sent // READ + 2) * READ
+    mirror.stall_after = stop
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == stop)
     manage_post("/manage/pause", id=dl_id)
-    mirror.stall_after = (reads + 1) * READ
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == (reads + 1) * READ)
+    mirror.stall_after = stop + READ
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == stop + READ)
     time.sleep(0.2)  # the loop goes round to the pause
+
+
+def _pause_and_read_on(mirror, dl_id, chunks):
+    """Pause between reads, resume, and wait until `chunks` more have arrived."""
+    _pause_between_reads(mirror, dl_id)
+    at_resume = download_status(dl_id)["downloaded_bytes"]
+    mirror.stall_after = None
+    manage_post("/manage/resume", id=dl_id)
+    assert wait_for(
+        lambda: download_status(dl_id)["downloaded_bytes"] >= at_resume + chunks * CHUNK,
+        timeout=15,
+    )
 
 
 def _pause_mid_file(mirrors, dl_id, seconds, hang_up=False, abruptly=False):
@@ -621,20 +635,15 @@ def test_a_connection_that_went_silent_during_a_pause_is_asked_again_soon_after_
 ):
     # A NAT timeout or a laptop's sleep can kill an idle connection with no
     # reset ever arriving: the mirror is simply silent from then on.
-    import time
-
     import zimi.server as srv
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
-    us.chunk_delay = 0.3
+    us.chunk_delay = 0.05
     dl_id = _start(mirrors)
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
-    manage_post("/manage/pause", id=dl_id)
-    time.sleep(1.5)  # the read in flight (64 KiB at 16 KiB / 0.3 s) lands; the download sits paused
-    us.stall_after = 0  # from here on the connection says nothing
+    _pause_between_reads(us, dl_id)  # from here on the connection says nothing
     manage_post("/manage/resume", id=dl_id)
     assert wait_for(lambda: len(us.requests) == 2, timeout=6), "sat on the silent connection"
     assert us.requests[1].startswith("bytes=") and us.requests[1] != "bytes=0-"
@@ -646,21 +655,6 @@ def test_a_connection_that_went_silent_during_a_pause_is_asked_again_soon_after_
         assert f.read() == mirrors.body
 
 
-def _pause_then_read_on(mirrors, dl_id):
-    """Pause once bytes flow, resume after 1.5 s, and wait until well more has
-    arrived since: the connection has shown it lived through the pause."""
-    import time
-
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
-    manage_post("/manage/pause", id=dl_id)
-    time.sleep(1.5)  # the read in flight lands; the download sits paused
-    at_resume = download_status(dl_id)["downloaded_bytes"]
-    manage_post("/manage/resume", id=dl_id)
-    assert wait_for(
-        lambda: download_status(dl_id)["downloaded_bytes"] >= at_resume + 6 * CHUNK, timeout=15
-    )
-
-
 def test_an_error_long_after_a_pause_moves_to_the_next_mirror(download_mirrors, monkeypatch):
     # Only a connection a pause may have killed is asked again; once it has
     # carried on for a while, an error is the mirror's own.
@@ -670,9 +664,9 @@ def test_an_error_long_after_a_pause_moves_to_the_next_mirror(download_mirrors, 
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
-    us.chunk_delay = 0.3
+    us.chunk_delay = 0.05
     dl_id = _start(mirrors)
-    _pause_then_read_on(mirrors, dl_id)
+    _pause_and_read_on(us, dl_id, 6)
     us.hang_up = True  # long after the pause, the mirror drops the download
     _finish(dl_id)
     assert len(us.requests) == 1, us.requests
@@ -689,9 +683,9 @@ def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
-    us.chunk_delay = 0.3
+    us.chunk_delay = 0.05
     dl_id = _start(mirrors)
-    _pause_then_read_on(mirrors, dl_id)
+    _pause_and_read_on(us, dl_id, 6)
     total = len(mirrors.body)
     assert wait_for(
         lambda: download_status(dl_id)["downloaded_bytes"] >= total - 4 * CHUNK, timeout=15
@@ -705,30 +699,16 @@ def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
 def test_each_pause_starts_the_count_again(download_mirrors, monkeypatch):
     # What arrived after an earlier pause proves nothing about a connection
     # the latest pause left idle.
-    import time
-
     from download_mirrors_fixture import fake_zim
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 24 * CHUNK)
-    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=16))
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=24))
     us, nl = mirrors.mirrors
-    us.chunk_delay = 0.1
+    us.chunk_delay = 0.05
     dl_id = _start(mirrors)
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0, timeout=10)
-
-    def pause_and_read_on(chunks):
-        manage_post("/manage/pause", id=dl_id)
-        time.sleep(0.6)  # the read in flight lands
-        at_resume = download_status(dl_id)["downloaded_bytes"]
-        manage_post("/manage/resume", id=dl_id)
-        assert wait_for(
-            lambda: download_status(dl_id)["downloaded_bytes"] >= at_resume + chunks * CHUNK,
-            timeout=15,
-        )
-
-    pause_and_read_on(18)  # short of the count since this pause
-    pause_and_read_on(10)  # short again, though past it counting both
+    _pause_and_read_on(us, dl_id, 18)  # short of the count since this pause
+    _pause_and_read_on(us, dl_id, 10)  # short again, though past it counting both
     us.hang_up = True
     _finish(dl_id)
     assert nl.requests == [], "the drop after the latest pause counted as the mirror's"
@@ -827,7 +807,7 @@ def test_a_mirror_that_cannot_resume_keeps_the_usual_patience_after_a_pause(
     us, nl = mirrors.mirrors
     us.no_range = True
     us.advertise_ranges = False
-    us.chunk_delay = 0.02
+    us.chunk_delay = 0.05
     dl_id = _start(mirrors)
     _pause_between_reads(us, dl_id)
     us.chunk_delay = 2.0  # alive, but slower than the after-pause patience
