@@ -662,6 +662,7 @@ def test_an_error_long_after_a_pause_moves_to_the_next_mirror(download_mirrors, 
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     us.chunk_delay = 0.05
@@ -681,6 +682,7 @@ def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 0.5)
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     us.chunk_delay = 0.05
@@ -703,6 +705,7 @@ def test_each_pause_starts_the_count_again(download_mirrors, monkeypatch):
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 24 * CHUNK)
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=24))
     us, nl = mirrors.mirrors
     us.chunk_delay = 0.05
@@ -852,5 +855,33 @@ def test_asked_again_after_a_pause_a_mirror_that_sends_the_whole_file_does_not_c
     _finish(dl_id)
     assert us.requests == [None, f"bytes={have}-"], us.requests
     assert nl.requests == [f"bytes={have}-"], "the partial was thrown away"
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
+
+
+def test_bytes_already_buffered_at_resume_do_not_prove_the_connection_alive(
+    download_mirrors, monkeypatch
+):
+    # During the pause the system kept taking bytes for the download; reading
+    # them after Resume says nothing about whether the connection still lives.
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)  # less than one buffer holds
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = 0.05
+    dl_id = _start(mirrors)
+    _pause_between_reads(us, dl_id)
+    paused_at = us.sent
+    us.stall_after = paused_at + 2 * READ  # sent while paused, then silent
+    assert wait_for(lambda: us.sent == paused_at + 2 * READ, timeout=5)
+    manage_post("/manage/resume", id=dl_id)
+    assert wait_for(lambda: len(us.requests) == 2, timeout=6), "sat on the silent connection"
+    us.stall_after = None
+    us.chunk_delay = 0
+    row = _finish(dl_id)
+    assert nl.requests == [] and _active_host(row) == [us.host]
     with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
         assert f.read() == mirrors.body

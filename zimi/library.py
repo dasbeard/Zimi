@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import socket
 import ssl
 import threading
 import time
@@ -3762,6 +3763,9 @@ PAUSED_READ_TIMEOUT_SECONDS = 30.0
 # arrived since: more than any socket buffer holds, so it is not just bytes
 # sent before the mirror hung up. Until then its errors are the pause's.
 PAUSE_SURVIVED_BYTES = 8 * 1024 * 1024
+# ...or this many of the connection's receive buffers, if more: a host tuned
+# for fast, distant links buffers more than the default allows for.
+PAUSE_SURVIVED_BUFFERS = 2
 
 DOWNLOAD_READ_TIMEOUT_SECONDS = 600
 
@@ -3782,12 +3786,13 @@ def _wait_unless_cancelled(dl, seconds):
         time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
 
 
-def _set_read_timeout(resp, seconds):
-    """How long each read on `resp` may wait from now on. urllib has no public
-    way to change it once open; a response of another shape keeps its own."""
+def _socket_of(resp):
+    """The socket under a urllib response, or None. urllib has no public way
+    to reach it once open; a response of another shape keeps its defaults."""
     sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-    if sock is not None:
-        sock.settimeout(seconds)
+    if sock is None:
+        log.debug("no socket under the %s response; read timeouts stay as opened", type(resp).__name__)
+    return sock
 
 
 def _download_from_url(dl, url, tmp_dest, asked_again=False):
@@ -3894,8 +3899,10 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
     can_resume = mode == "ab" or (
         not ignored_range and resp.headers.get("Accept-Ranges", "").lower() == "bytes"
     )
+    sock = _socket_of(resp)
     after_pause = False
     since_pause = 0
+    survived = PAUSE_SURVIVED_BYTES
 
     def a_pause_may_have_cut_it():
         return after_pause and can_resume and not dl.get("cancelled")
@@ -3908,8 +3915,13 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
                 # another.
                 if _wait_while_paused(dl):
                     after_pause, since_pause = True, 0
-                    if can_resume:  # else nothing could ask it again: no use cutting it short
-                        _set_read_timeout(resp, PAUSED_READ_TIMEOUT_SECONDS)
+                    if can_resume and sock is not None:
+                        # (else nothing could ask it again: no use cutting it short)
+                        sock.settimeout(PAUSED_READ_TIMEOUT_SECONDS)
+                        # What the system took in during the pause arrives at
+                        # once and proves nothing.
+                        rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+                        survived = max(PAUSE_SURVIVED_BYTES, PAUSE_SURVIVED_BUFFERS * rcvbuf)
                 if dl.get("cancelled"):
                     break
                 chunk = resp.read(65536)
@@ -3919,9 +3931,10 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
                 if after_pause:
                     since_pause += len(chunk)
-                    if since_pause >= PAUSE_SURVIVED_BYTES:
+                    if since_pause >= survived:
                         after_pause = False
-                        _set_read_timeout(resp, DOWNLOAD_READ_TIMEOUT_SECONDS)
+                        if sock is not None:
+                            sock.settimeout(DOWNLOAD_READ_TIMEOUT_SECONDS)
                 # Global download-speed cap (shared across all HTTP pulls).
                 delay = _download_throttle.consume(len(chunk), _download_rate_bps())
                 if delay > 0:
