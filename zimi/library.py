@@ -3790,11 +3790,13 @@ def _set_read_timeout(resp, seconds):
         sock.settimeout(seconds)
 
 
-def _download_from_url(dl, url, tmp_dest):
+def _download_from_url(dl, url, tmp_dest, asked_again=False):
     """Attempt to download from a single URL. Returns (success, error_msg).
 
     Downloads to a .zim.tmp file first. Supports resuming via HTTP Range header.
     On transient failure, keeps the .tmp file for resume on the next mirror.
+    `asked_again`: this asks for the rest after a pause may have cut the
+    connection, so the whole file back fails rather than costs the partial.
     """
     dl["_mirror_url"] = url  # track current mirror for UI display
     existing_size = 0
@@ -3874,6 +3876,9 @@ def _download_from_url(dl, url, tmp_dest):
         dl["downloaded_bytes"] = existing_size
         mode = "ab"
     else:
+        if asked_again and existing_size > 0:
+            resp.close()
+            return False, f"{urlparse(url).hostname} sent the whole file, not the rest"
         total = int(resp.headers.get("Content-Length", 0))
         dl["total_bytes"] = total
         dl["downloaded_bytes"] = 0  # reset: mirror doesn't support resume
@@ -3924,7 +3929,7 @@ def _download_from_url(dl, url, tmp_dest):
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         resp.close()
         if a_pause_may_have_cut_it():
-            return _download_from_url(dl, url, tmp_dest)  # resumes from the partial
+            return _download_from_url(dl, url, tmp_dest, asked_again=True)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     resp.close()
     if dl.get("cancelled"):
@@ -3933,7 +3938,7 @@ def _download_from_url(dl, url, tmp_dest):
     if total > 0:
         actual = os.path.getsize(tmp_dest)
         if actual < total and a_pause_may_have_cut_it():
-            return _download_from_url(dl, url, tmp_dest)  # resumes from the partial
+            return _download_from_url(dl, url, tmp_dest, asked_again=True)  # resumes from the partial
         if actual != total:
             return (
                 False,

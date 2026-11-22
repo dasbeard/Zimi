@@ -820,3 +820,37 @@ def test_a_mirror_that_cannot_resume_keeps_the_usual_patience_after_a_pause(
     assert _active_host(row) == [us.host]
     with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
         assert f.read() == mirrors.body
+
+
+@pytest.mark.parametrize("dropped", ["closed", "silent"])
+def test_asked_again_after_a_pause_a_mirror_that_sends_the_whole_file_does_not_cost_the_partial(
+    download_mirrors, monkeypatch, dropped
+):
+    # It said it takes Range requests and was never seen ignoring one, so it
+    # is asked again; the whole file back is not the rest, and the next
+    # mirror goes on from the partial instead.
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.no_range = True  # advertise_ranges stays on
+    us.chunk_delay = 0.05
+    dl_id = _start(mirrors)
+    _pause_between_reads(us, dl_id)
+    have = download_status(dl_id)["downloaded_bytes"]
+    if dropped == "closed":
+        us.hang_up = True  # it drops the paused connection
+        assert wait_for(lambda: not us.hang_up, timeout=5)
+        us.stall_after = None
+        manage_post("/manage/resume", id=dl_id)
+    else:  # it stays silent: the read after Resume times out
+        monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
+        manage_post("/manage/resume", id=dl_id)
+        assert wait_for(lambda: len(us.requests) == 2, timeout=6)
+        us.stall_after = None
+    _finish(dl_id)
+    assert us.requests == [None, f"bytes={have}-"], us.requests
+    assert nl.requests == [f"bytes={have}-"], "the partial was thrown away"
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
