@@ -3890,12 +3890,12 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
         ignored_range = existing_size > 0
         existing_size = 0
         mode = "wb"
-    # A mirror may drop a connection a pause left idle, loudly or in silence.
-    # When this one can resume (it answered a Range, or says it takes them and
-    # was not just shown ignoring one), a
-    # connection that breaks or goes quiet after a pause asks it again for the
-    # rest, rather than count that as its failure; one still open just reads
-    # on. Once it has carried on for a while, its errors are its own again.
+    # A download mirror may drop a connection a pause left idle, loudly or in
+    # silence. When this one can resume (it answered a Range, or says it takes
+    # them and was not just shown ignoring one), a connection that breaks or
+    # goes quiet after a pause asks it again for the rest, rather than count
+    # that as its failure; one still open just reads on. Once it has carried
+    # on for a while, its errors are its own again.
     can_resume = mode == "ab" or (
         not ignored_range and resp.headers.get("Accept-Ranges", "").lower() == "bytes"
     )
