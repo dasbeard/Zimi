@@ -3903,7 +3903,8 @@ def _download_from_url(dl, url, tmp_dest):
                 # another.
                 if _wait_while_paused(dl):
                     after_pause, since_pause = True, 0
-                    _set_read_timeout(resp, PAUSED_READ_TIMEOUT_SECONDS)
+                    if can_resume:  # else nothing could ask it again: no use cutting it short
+                        _set_read_timeout(resp, PAUSED_READ_TIMEOUT_SECONDS)
                 if dl.get("cancelled"):
                     break
                 chunk = resp.read(65536)

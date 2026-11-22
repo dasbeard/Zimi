@@ -480,6 +480,27 @@ def test_cancelling_during_the_wait_before_the_retry_ends_it_at_once(
     assert len(mirrors.mirrors[0].requests) == 1
 
 
+READ = 65536  # what the download asks of the connection at a time
+
+
+def _pause_between_reads(mirror, dl_id, reads=2):
+    """Pause a fresh download while its read loop is holding, not mid-read.
+
+    The mirror stops at a read boundary; Pause comes while the next read
+    waits; one more read is let through, so that read lands and the loop
+    meets the pause. The mirror is then silent until the test changes
+    `stall_after`. Needs a quick `chunk_delay`.
+    """
+    import time
+
+    mirror.stall_after = reads * READ
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == reads * READ)
+    manage_post("/manage/pause", id=dl_id)
+    mirror.stall_after = (reads + 1) * READ
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == (reads + 1) * READ)
+    time.sleep(0.2)  # the loop goes round to the pause
+
+
 def _pause_mid_file(mirrors, dl_id, seconds, hang_up=False, abruptly=False):
     """Pause once bytes are flowing, for `seconds`; the first mirror may hang up meanwhile."""
     import time
@@ -790,3 +811,32 @@ def test_a_pause_that_lands_after_the_probe_finished_does_not_probe_again(downlo
     manage_post("/manage/resume", id=dl_id)
     _finish(dl_id)
     assert [m.requests.count(_PROBE) for m in mirrors.mirrors] == [1, 1]
+
+
+def test_a_mirror_that_cannot_resume_keeps_the_usual_patience_after_a_pause(
+    download_mirrors, monkeypatch
+):
+    # Nothing could ask it again for the rest, so a short wait only loses it.
+    import time
+
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.no_range = True
+    us.advertise_ranges = False
+    us.chunk_delay = 0.02
+    dl_id = _start(mirrors)
+    _pause_between_reads(us, dl_id)
+    us.chunk_delay = 2.0  # alive, but slower than the after-pause patience
+    us.stall_after = None
+    manage_post("/manage/resume", id=dl_id)
+    time.sleep(3.0)
+    us.chunk_delay = 0
+    row = _finish(dl_id)
+    assert len(us.requests) == 1 and nl.requests == [], (us.requests, nl.requests)
+    assert _active_host(row) == [us.host]
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
