@@ -3801,7 +3801,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
     Downloads to a .zim.tmp file first. Supports resuming via HTTP Range header.
     On transient failure, keeps the .tmp file for resume on the next mirror.
     `asked_again`: this asks for the rest after a pause may have cut the
-    connection, so the whole file back fails rather than costs the partial.
+    connection, so on a .meta4 download the whole file back fails, and the
+    next download mirror goes on from the partial.
     """
     dl["_mirror_url"] = url  # track current mirror for UI display
     existing_size = 0
@@ -3881,7 +3882,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
         dl["downloaded_bytes"] = existing_size
         mode = "ab"
     else:
-        if asked_again and existing_size > 0:
+        # Only a .meta4 download has another download mirror to go on from
+        # the partial; with one source, starting again is the way to finish.
+        if asked_again and existing_size > 0 and dl.get("_metalink"):
             resp.close()
             return False, f"{urlparse(url).hostname} sent the whole file, not the rest"
         total = int(resp.headers.get("Content-Length", 0))

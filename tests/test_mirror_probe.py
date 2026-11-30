@@ -47,6 +47,14 @@ def _finish(dl_id):
     return row
 
 
+def _assert_file_whole(mirrors):
+    """The finished file is the fake ZIM, byte for byte."""
+    import zimi.server as srv
+
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
+
+
 def _active_host(row):
     return [r["host"] for r in row["mirrors"] if r["state"] == "active"]
 
@@ -885,3 +893,31 @@ def test_bytes_already_buffered_at_resume_do_not_prove_the_connection_alive(
     assert nl.requests == [] and _active_host(row) == [us.host]
     with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
         assert f.read() == mirrors.body
+
+
+@pytest.mark.parametrize("dropped", ["closed", "silent"])
+def test_a_download_with_one_source_that_sends_the_whole_file_after_a_pause_still_finishes(
+    download_mirrors, monkeypatch, dropped
+):
+    # With no other download mirror to go on from the partial, starting the
+    # file again is the only way to finish it.
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    mirrors = download_mirrors(countries=())
+    only = mirrors.origin
+    only.no_range = True  # advertise_ranges stays on
+    only.chunk_delay = 0.05
+    dl_id, err = lib._start_download(only.url, size_bytes=len(mirrors.body))
+    assert err is None, err
+    _pause_between_reads(only, dl_id)
+    if dropped == "closed":
+        only.hang_up = True
+        assert wait_for(lambda: not only.hang_up, timeout=5)
+        only.stall_after = None
+        manage_post("/manage/resume", id=dl_id)
+    else:
+        monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
+        manage_post("/manage/resume", id=dl_id)
+        assert wait_for(lambda: len(only.requests) == 2, timeout=6)
+        only.stall_after = None
+    _finish(dl_id)
+    _assert_file_whole(mirrors)
