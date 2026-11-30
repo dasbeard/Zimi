@@ -34,6 +34,24 @@ def _probe_every_file(monkeypatch):
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 0)
 
 
+_HOLDING = set()  # ids of downloads whose read loop has come to a pause
+
+
+@pytest.fixture(autouse=True)
+def _see_pauses_held(monkeypatch):
+    """Note each download whose read loop reaches a pause, so a test waits on
+    that rather than a timer. The real wait runs unchanged."""
+    real = lib._wait_while_paused
+
+    def wait(dl):
+        if dl.get("paused"):
+            _HOLDING.add(dl["id"])
+        return real(dl)
+
+    _HOLDING.clear()
+    monkeypatch.setattr(lib, "_wait_while_paused", wait)
+
+
 def _start(mirrors):
     dl_id, err = lib._start_download(mirrors.meta4_url, size_bytes=len(mirrors.body))
     assert err is None, err
@@ -148,10 +166,7 @@ def test_a_mirror_that_errors_hands_over_to_the_next_ranked_one_mid_file(
     states = {r["host"]: r["state"] for r in row["mirrors"]}
     assert states[fr.host] == "failed"
     assert row["mirrors"][-1]["host"] == fr.host
-    import zimi.server as srv
-
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_nothing_is_probed_once_zimi_is_offline(download_mirrors, monkeypatch):
@@ -279,8 +294,7 @@ def test_a_probe_that_breaks_never_fails_the_download_or_loses_its_bytes(
     with open(partial, "wb") as f:
         f.write(mirrors.body[: 2 * PIECE])  # a download resuming after a restart
     _finish(_start(mirrors))
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
     us = mirrors.mirrors[0]
     assert f"bytes={2 * PIECE}-" in us.requests, "the partial was not resumed"
 
@@ -348,8 +362,6 @@ def test_a_download_with_one_download_mirror_is_not_probed(download_mirrors):
 def test_a_mirror_that_dropped_a_paused_download_carries_on_after_resume(
     download_mirrors, monkeypatch, abruptly
 ):
-    import zimi.server as srv
-
     # A paused download leaves its connection idle; a mirror may drop it.
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     mirrors = download_mirrors(countries=("us", "nl"))
@@ -361,8 +373,7 @@ def test_a_mirror_that_dropped_a_paused_download_carries_on_after_resume(
     assert nl.requests == [], "the paused download left a mirror that was fine"
     assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests
     assert _active_host(row) == [us.host]
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_a_failed_mirror_is_tried_again_after_the_rest(download_mirrors, monkeypatch):
@@ -488,7 +499,7 @@ def test_cancelling_during_the_wait_before_the_retry_ends_it_at_once(
     assert len(mirrors.mirrors[0].requests) == 1
 
 
-READ = 65536  # what the download asks of the connection at a time
+READ = lib.DOWNLOAD_READ_BYTES  # what the download asks of the connection at a time
 
 
 def _pause_between_reads(mirror, dl_id):
@@ -500,15 +511,13 @@ def _pause_between_reads(mirror, dl_id):
     test changes `stall_after`. For a download whose reply started at byte 0,
     with a quick `chunk_delay`.
     """
-    import time
-
     stop = (mirror.sent // READ + 2) * READ
     mirror.stall_after = stop
     assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == stop)
+    _HOLDING.discard(dl_id)
     manage_post("/manage/pause", id=dl_id)
     mirror.stall_after = stop + READ
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] == stop + READ)
-    time.sleep(0.2)  # the loop goes round to the pause
+    assert wait_for(lambda: dl_id in _HOLDING), "the read loop never came to the pause"
 
 
 def _pause_and_read_on(mirror, dl_id, chunks):
@@ -556,8 +565,6 @@ def test_a_mirror_that_cannot_resume_is_not_asked_again_after_a_pause(
 ):
     # Asked for the rest, it would send the whole file and the partial
     # would be thrown away; the next mirror takes over from the partial.
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
@@ -569,8 +576,7 @@ def test_a_mirror_that_cannot_resume_is_not_asked_again_after_a_pause(
     _finish(dl_id)
     assert len(us.requests) == 1, us.requests
     assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_a_probe_stopped_by_pause_stays_stopped_after_resume(download_mirrors, monkeypatch):
@@ -643,8 +649,6 @@ def test_a_connection_that_went_silent_during_a_pause_is_asked_again_soon_after_
 ):
     # A NAT timeout or a laptop's sleep can kill an idle connection with no
     # reset ever arriving: the mirror is simply silent from then on.
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
     mirrors = download_mirrors(countries=("us", "nl"))
@@ -659,15 +663,12 @@ def test_a_connection_that_went_silent_during_a_pause_is_asked_again_soon_after_
     us.chunk_delay = 0
     row = _finish(dl_id)
     assert nl.requests == [] and _active_host(row) == [us.host]
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_an_error_long_after_a_pause_moves_to_the_next_mirror(download_mirrors, monkeypatch):
     # Only a connection a pause may have killed is asked again; once it has
     # carried on for a while, an error is the mirror's own.
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
@@ -680,8 +681,7 @@ def test_an_error_long_after_a_pause_moves_to_the_next_mirror(download_mirrors, 
     _finish(dl_id)
     assert len(us.requests) == 1, us.requests
     assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
@@ -708,18 +708,21 @@ def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
 
 def test_each_pause_starts_the_count_again(download_mirrors, monkeypatch):
     # What arrived after an earlier pause proves nothing about a connection
-    # the latest pause left idle.
+    # the latest pause left idle, even while that earlier count still runs.
     from download_mirrors_fixture import fake_zim
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
-    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 24 * CHUNK)
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 40 * CHUNK)
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=24))
     us, nl = mirrors.mirrors
     us.chunk_delay = 0.05
     dl_id = _start(mirrors)
-    _pause_and_read_on(us, dl_id, 18)  # short of the count since this pause
-    _pause_and_read_on(us, dl_id, 10)  # short again, though past it counting both
+    # The second pause lands with the first count still short of 40 chunks
+    # (8 read on, and at most three reads while the helper finds a boundary).
+    _pause_and_read_on(us, dl_id, 8)
+    _pause_and_read_on(us, dl_id, 30)  # short of 40 since this pause; past it counting both
+    us.stall_after = us.sent  # hold still, so the count stops where it is
     us.hang_up = True
     _finish(dl_id)
     assert nl.requests == [], "the drop after the latest pause counted as the mirror's"
@@ -737,8 +740,6 @@ def test_a_mirror_that_resumed_the_partial_is_asked_again_after_a_pause_without_
     download_mirrors, monkeypatch
 ):
     # It answered the Range with 206: that shows it resumes, header or not.
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
@@ -750,8 +751,7 @@ def test_a_mirror_that_resumed_the_partial_is_asked_again_after_a_pause_without_
     _finish(dl_id)
     assert nl.requests == [], "the paused download left a mirror that resumes"
     assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_a_mirror_that_ignored_the_range_is_not_asked_again_though_it_says_it_can(
@@ -759,8 +759,6 @@ def test_a_mirror_that_ignored_the_range_is_not_asked_again_though_it_says_it_ca
 ):
     # Asked for the rest, it sent the whole file: asking again after a pause
     # would throw the partial away, whatever its Accept-Ranges says.
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
@@ -772,8 +770,7 @@ def test_a_mirror_that_ignored_the_range_is_not_asked_again_though_it_says_it_ca
     _finish(dl_id)
     assert len(us.requests) == 1, us.requests
     assert nl.requests and nl.requests[0].startswith("bytes=") and nl.requests[0] != "bytes=0-"
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_a_pause_that_lands_after_the_probe_finished_does_not_probe_again(download_mirrors, monkeypatch):
@@ -810,8 +807,6 @@ def test_a_mirror_that_cannot_resume_keeps_the_usual_patience_after_a_pause(
     # Nothing could ask it again for the rest, so a short wait only loses it.
     import time
 
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
     mirrors = download_mirrors(countries=("us", "nl"))
@@ -829,8 +824,7 @@ def test_a_mirror_that_cannot_resume_keeps_the_usual_patience_after_a_pause(
     row = _finish(dl_id)
     assert len(us.requests) == 1 and nl.requests == [], (us.requests, nl.requests)
     assert _active_host(row) == [us.host]
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 @pytest.mark.parametrize("dropped", ["closed", "silent"])
@@ -839,9 +833,7 @@ def test_asked_again_after_a_pause_a_mirror_that_sends_the_whole_file_does_not_c
 ):
     # It said it takes Range requests and was never seen ignoring one, so it
     # is asked again; the whole file back is not the rest, and the next
-    # mirror goes on from the partial instead.
-    import zimi.server as srv
-
+    # download mirror goes on from the partial instead.
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
@@ -863,8 +855,7 @@ def test_asked_again_after_a_pause_a_mirror_that_sends_the_whole_file_does_not_c
     _finish(dl_id)
     assert us.requests == [None, f"bytes={have}-"], us.requests
     assert nl.requests == [f"bytes={have}-"], "the partial was thrown away"
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 def test_bytes_already_buffered_at_resume_do_not_prove_the_connection_alive(
@@ -872,8 +863,6 @@ def test_bytes_already_buffered_at_resume_do_not_prove_the_connection_alive(
 ):
     # During the pause the system kept taking bytes for the download; reading
     # them after Resume says nothing about whether the connection still lives.
-    import zimi.server as srv
-
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
     monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 2 * CHUNK)  # less than one buffer holds
@@ -891,8 +880,7 @@ def test_bytes_already_buffered_at_resume_do_not_prove_the_connection_alive(
     us.chunk_delay = 0
     row = _finish(dl_id)
     assert nl.requests == [] and _active_host(row) == [us.host]
-    with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
-        assert f.read() == mirrors.body
+    _assert_file_whole(mirrors)
 
 
 @pytest.mark.parametrize("dropped", ["closed", "silent"])

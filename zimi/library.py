@@ -3768,6 +3768,7 @@ PAUSE_SURVIVED_BYTES = 8 * 1024 * 1024
 PAUSE_SURVIVED_BUFFERS = 2
 
 DOWNLOAD_READ_TIMEOUT_SECONDS = 600
+DOWNLOAD_READ_BYTES = 65536  # asked of the connection at a time
 
 
 def _wait_while_paused(dl):
@@ -3905,7 +3906,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
     sock = _socket_of(resp)
     after_pause = False
     since_pause = 0
-    survived = PAUSE_SURVIVED_BYTES
+    survived_bytes = PAUSE_SURVIVED_BYTES
 
     def a_pause_may_have_cut_it():
         return after_pause and can_resume and not dl.get("cancelled")
@@ -3924,17 +3925,17 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
                         # What the system took in during the pause arrives at
                         # once and proves nothing.
                         rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
-                        survived = max(PAUSE_SURVIVED_BYTES, PAUSE_SURVIVED_BUFFERS * rcvbuf)
+                        survived_bytes = max(PAUSE_SURVIVED_BYTES, PAUSE_SURVIVED_BUFFERS * rcvbuf)
                 if dl.get("cancelled"):
                     break
-                chunk = resp.read(65536)
+                chunk = resp.read(DOWNLOAD_READ_BYTES)
                 if not chunk:
                     break
                 f.write(chunk)
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
                 if after_pause:
                     since_pause += len(chunk)
-                    if since_pause >= survived:
+                    if since_pause >= survived_bytes:
                         after_pause = False
                         if sock is not None:
                             sock.settimeout(DOWNLOAD_READ_TIMEOUT_SECONDS)
