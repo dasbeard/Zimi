@@ -348,6 +348,19 @@ def _no_router_changes(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_downloads_kept_from_another_test(monkeypatch):
+    """Pending downloads a restart leaves for a later run are kept in memory and written with every save of the pending
+    list: one a test's resume kept must not turn up in the next test's file."""
+    try:
+        from zimi import library
+    except Exception:
+        yield
+        return
+    monkeypatch.setattr(library, "_kept_pending", {})
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _p2p_prefs_path_is_put_back(monkeypatch):
     """A test that points the BT prefs at its own temp file (p2p.set_prefs_path) leaves them there for the next test of the
     worker, whose "seeding is on by default" then reads a stranger's file."""

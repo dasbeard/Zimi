@@ -11,6 +11,7 @@ Kiwix's order.
 
 import os
 import sys
+import time
 
 import pytest
 
@@ -235,10 +236,13 @@ def test_verified_bytes_are_saved_now_and_then_not_after_every_piece(
     body = fake_zim(n_pieces=40)
     mirrors = download_mirrors(countries=("us",), body=body)
     mirrors.mirrors[0].chunk_delay = 0.01  # 160 writes: about two seconds
+    began = time.monotonic()
     _finish(_start(mirrors))
+    ran = time.monotonic() - began
     during = [v for v in saved if v and v < len(body)]
     assert len(set(during)) >= 2, f"saved only {saved} while it ran"
-    assert len(during) < 20, f"{len(during)} saves for 40 pieces"
+    # One save per 0.3 s it ran, however slow the machine: not one per piece.
+    assert len(during) <= ran / 0.3 + 2, f"{len(during)} saves in {ran:.1f} s"
     assert all(v % PIECE == 0 for v in during), during
 
 
@@ -449,3 +453,222 @@ def test_leaving_after_a_download_finished_keeps_downloads_still_to_resume(
     lib.note_exiting()
     with open(path) as f:
         assert json.load(f) == pending
+
+
+def test_saved_verified_bytes_past_a_partial_cut_inside_a_piece_go_on_from_that_piece(
+    download_mirrors,
+):
+    # A crash cut the partial half-way through piece 2, short of what the
+    # record says was verified. Piece 2 is checked whole, its first half from
+    # disk: the mirror that sends the second half is not blamed for it.
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    cut = 2 * PIECE + PIECE // 2
+    row = _finish(restart_with_partial(mirrors, mirrors.body[:cut], verified_bytes=5 * PIECE))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert us.requests == [f"bytes={cut}-"], us.requests
+    assert all(r["state"] != "dropped" for r in row["mirrors"])
+
+
+def _partial_reads(monkeypatch, mirrors):
+    """How many times the download opens its partial file to read it back."""
+    import builtins
+
+    reads = []
+    real = builtins.open
+
+    def counting(path, mode="r", *a, **k):
+        if str(path).endswith(mirrors.filename + ".tmp") and "r" in mode and "+" not in mode:
+            reads.append(path)
+        return real(path, mode, *a, **k)
+
+    monkeypatch.setattr(lib, "open", counting, raising=False)
+    return reads
+
+
+def test_a_partial_from_before_piece_checks_is_read_back_once_whichever_mirrors_follow(
+    download_mirrors, monkeypatch
+):
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.fail_status = 503  # the next mirror goes on from the same partial
+    reads = _partial_reads(monkeypatch, mirrors)
+    row = _finish(restart_with_partial(mirrors, mirrors.body[: 4 * PIECE]))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert nl.requests == [f"bytes={4 * PIECE}-"], nl.requests
+    assert len(reads) == 1, f"the partial was read back {len(reads)} times"
+
+
+def test_a_partial_from_before_piece_checks_has_its_check_saved_once_done(
+    download_mirrors, monkeypatch
+):
+    import threading
+
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
+    saved = _saved_verified_bytes(monkeypatch)
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.origin.meta4_gate = threading.Event()  # the resume saves before the check
+    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE + PIECE // 2])
+    mirrors.origin.meta4_gate.set()
+    _finish(dl_id)
+    assert 4 * PIECE in saved, f"the check was never saved: {saved}"
+
+
+def test_a_mirror_that_starts_the_file_again_saves_that_nothing_is_verified_yet(
+    download_mirrors, monkeypatch
+):
+    # A crash before the next timer save must not leave the record trusting
+    # bytes the new start has already written over.
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
+    saved = _saved_verified_bytes(monkeypatch)
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.mirrors[0].no_range = True
+    row = _finish(restart_with_partial(mirrors, mirrors.body[: 3 * PIECE], verified_bytes=3 * PIECE))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert 0 in saved, f"the start again was never saved: {saved}"
+
+
+def test_a_whole_file_sent_with_no_length_still_has_its_last_short_piece_checked(
+    download_mirrors,
+):
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.no_length = True
+    us.corrupt_piece = 7  # the last, short piece
+    row = _finish(_start(mirrors))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert _states(row)[us.host] == ("dropped", "bad_piece")
+    assert nl.requests == [f"bytes={7 * PIECE}-"], nl.requests
+
+
+def test_a_mirror_that_sent_none_of_a_piece_is_not_blamed_for_its_start(download_mirrors):
+    # The first half of piece 2 is wrong and from before the restart. us
+    # answers, then hangs up before sending a byte; in the retry round it
+    # sends the rest of piece 2. It sent only half the piece, so it is not
+    # dropped: the piece is fetched again whole.
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    body = mirrors.body
+    cut = 2 * PIECE + PIECE // 2
+    partial = body[: 2 * PIECE] + _flipped(body[2 * PIECE : cut])
+    us.hang_up = True
+    nl.fail_first = 1
+    mirrors.origin.fail_status = 503
+    row = _finish(restart_with_partial(mirrors, partial, verified_bytes=2 * PIECE))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == body
+    assert us.requests == [f"bytes={cut}-", f"bytes={cut}-", f"bytes={2 * PIECE}-"], us.requests
+    assert all(r["state"] != "dropped" for r in row["mirrors"])
+
+
+def test_a_meta4_download_whose_meta4_cannot_be_read_still_fails_with_a_generic_error(
+    download_mirrors,
+):
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.origin.meta4 = b"not a metalink"  # so only the direct URL is left
+    mirrors.origin.fail_status = 503
+    row = _finish(_start(mirrors))
+    assert row["error"]
+    for detail in ("127.0.0.1", "503", "HTTP", "Last"):
+        assert detail not in row["error"], f"{detail!r} in {row['error']!r}"
+
+
+def test_a_download_kept_for_a_later_run_stays_in_the_file_while_others_come_and_go(
+    download_mirrors, monkeypatch
+):
+    # Zimi restarted offline: the pending download waits for a run that may
+    # use the internet. Downloads started and finished meanwhile, and their
+    # saves, leave it there.
+    import json
+
+    import zimi.server as srv
+
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 0.1)
+    path = os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
+    later = {"url": "https://download.kiwix.org/zim/a_2026-01.zim", "filename": "a_2026-01.zim"}
+    with open(path, "w") as f:
+        json.dump({"pending": [later]}, f)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    monkeypatch.delenv("ZIMI_OFFLINE")
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.mirrors[0].chunk_delay = 0.01
+    assert _finish(_start(mirrors))["error"] is None
+    with open(path) as f:
+        filenames = [p.get("filename") for p in json.load(f)["pending"]]
+    assert filenames == [later["filename"]], filenames
+
+
+def test_leaving_while_the_download_list_is_held_does_not_hang(download_mirrors, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(lib, "_exiting", False)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lib._download_lock:
+            held.set()
+            release.wait(30)
+
+    threading.Thread(target=hold, daemon=True).start()
+    assert held.wait(5)
+    leaving = threading.Thread(target=lib.note_exiting, daemon=True)
+    try:
+        leaving.start()
+        leaving.join(10)
+        assert not leaving.is_alive(), "leaving waited on the held list"
+    finally:
+        release.set()
+        leaving.join(10)
+
+
+def test_the_check_of_a_partial_says_how_far_it_has_got(download_mirrors, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(lib, "_SHA_CHUNK", PIECE)  # a read per piece
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.origin.meta4_gate = threading.Event()
+    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE])
+    seen = []
+    real_wait = lib._wait_while_paused
+
+    def wait(dl):  # before each read of the check
+        if dl.get("checking"):
+            seen.append(download_status(dl_id)["downloaded_bytes"])
+        return real_wait(dl)
+
+    monkeypatch.setattr(lib, "_wait_while_paused", wait)
+    mirrors.origin.meta4_gate.set()
+    assert _finish(dl_id)["error"] is None
+    assert seen[1:] == [PIECE, 2 * PIECE, 3 * PIECE], seen
+
+
+def test_a_download_kept_for_a_later_run_and_started_again_is_gone_once_it_finishes(
+    download_mirrors, monkeypatch
+):
+    import json
+
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us",))
+    path = os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
+    later = {"url": mirrors.meta4_url, "filename": mirrors.filename}
+    with open(path, "w") as f:
+        json.dump({"pending": [later]}, f)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    monkeypatch.delenv("ZIMI_OFFLINE")
+    dl_id = _start(mirrors)
+    assert _finish(dl_id)["error"] is None
+    # The finished row leaves the list an hour on; the next save still has
+    # nothing to keep.
+    lib._active_downloads[dl_id]["started"] -= 7200
+    lib._get_downloads()
+    assert dl_id not in lib._active_downloads
+    lib._save_pending_downloads()
+    with open(path) as f:
+        assert json.load(f)["pending"] == []

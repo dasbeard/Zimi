@@ -1329,12 +1329,21 @@ def _pending_downloads_path():
     return os.path.join(_srv.ZIMI_DATA_DIR, "downloads.json")
 
 
+# Pending downloads the last restart left for a later run (a peer not back
+# yet, or Zimi offline), by filename. Not running, so only this keeps them in
+# the file whenever it is saved. Callers hold _download_lock.
+_kept_pending = {}
+
+
 def _persist_pending_downloads():
     """Snapshot every not-yet-finished download so a restart can resume
-    them (queue and active slots are otherwise memory-only). Callers hold
-    _download_lock; the write is atomic and tiny."""
+    them (queue and active slots are otherwise memory-only), and the ones
+    the last restart left for a later run. Callers hold _download_lock; the
+    write is atomic and tiny."""
     items = []
+    here = set()
     for dl in list(_active_downloads.values()) + list(_download_queue):
+        here.add(dl.get("filename"))
         # NOMAD owns a job it was handed: it keeps going across our restarts.
         if dl.get("done") or dl.get("cancelled") or dl.get("_source") == "nomad":
             continue
@@ -1354,6 +1363,11 @@ def _persist_pending_downloads():
                 "verified_bytes": dl.get("_verified_bytes"),
             }
         )
+    for filename in list(_kept_pending):
+        if filename in here:
+            del _kept_pending[filename]  # started again this run: that one counts
+        else:
+            items.append(_kept_pending[filename])
     _srv._atomic_write_json(_pending_downloads_path(), {"pending": items})
 
 
@@ -1447,20 +1461,12 @@ def resume_pending_downloads():
         except Exception as e:
             log.warning("Resume failed for %s: %s", it.get("filename"), e)
     # Single atomic rewrite, entirely under the lock: active/queued
-    # entries from the resubmissions plus the deferred (kept) ones. A
-    # download completing concurrently can't be resurrected as pending,
-    # because nothing here reads the file back outside the lock.
+    # entries from the resubmissions plus the deferred (kept) ones, which
+    # every later save keeps too. A download completing concurrently can't
+    # be resurrected as pending, because nothing here reads the file back.
     with _download_lock:
+        _kept_pending.update((k.get("filename"), k) for k in kept)
         _persist_pending_downloads()
-        if kept:
-            try:
-                with open(path, encoding="utf-8") as f:
-                    current = json.load(f).get("pending", [])
-            except (OSError, ValueError):
-                current = []
-            have = {c.get("filename") for c in current}
-            current.extend(k for k in kept if k.get("filename") not in have)
-            _srv._atomic_write_json(path, {"pending": current})
     if resumed:
         log.info("Resumed %d pending download(s) from the previous run", resumed)
     return resumed
@@ -3883,6 +3889,7 @@ def _check_partial(dl, url, tmp_dest, metalink):
     """
     have = os.path.getsize(tmp_dest) if os.path.exists(tmp_dest) else 0
     start = min(dl.get("_verified_bytes", 0), have)
+    start -= start % metalink.piece_length  # a piece cut short is checked whole
     size = metalink.size or dl.get("size_bytes") or 0
     check = _PieceCheck(metalink, start, size)
     if have > start:
@@ -3906,6 +3913,8 @@ def _check_partial(dl, url, tmp_dest, metalink):
         finally:
             dl["checking"] = False
     dl["_verified_bytes"] = check.verified
+    if have > start:
+        _save_pending_downloads()  # so a restart need not check it again
     if check.pos > check.verified and dl.get("_tail_from") != url:
         check.mixed = check.verified // check.length
     return check
@@ -4030,11 +4039,11 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
         return after_pause and can_resume and not dl.get("cancelled")
 
     if check and mode == "wb":
-        check = _PieceCheck(metalink, 0, total)  # the file starts again
+        check = _PieceCheck(metalink, 0, total or check.size)  # the file starts again
+        dl["_verified_bytes"] = 0
+        _save_pending_downloads()  # what was verified is being written over
     elif check and total:
         check.size = total
-    if check:
-        dl["_tail_from"] = url  # the bytes after the last whole piece are this one's
     next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
     bad_piece = None  # where a piece that failed its checksum starts
     try:
@@ -4063,6 +4072,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
                 bad_piece = check.feed(chunk) if check else None
                 if check:
+                    dl["_tail_from"] = url  # the bytes after the last whole piece are this one's
                     dl["_verified_bytes"] = check.verified
                     if time.monotonic() >= next_save:
                         next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
@@ -4477,11 +4487,12 @@ def _download_thread(dl):
                 dl["error"] = "Cancelled"
                 return
             dl["done"] = True
-            if dl.get("_metalink"):
+            if dl.get("_meta4"):
                 # A .meta4 download tries again; the count says so. What the
-                # last download mirror said goes only to the log.
-                log.warning("Every download mirror failed for %s. Last: %s", dl["filename"], last_error)
-                dl["error"] = f"All {len(mirrors)} mirror(s) failed after {tries} tries"
+                # last source said goes only to the log, even when its .meta4
+                # could not be read and only the direct URL was left.
+                log.warning("Every download source failed for %s. Last: %s", dl["filename"], last_error)
+                dl["error"] = f"All {len(mirrors)} download sources failed or were dropped after {tries} tries"
                 detail = dl["error"]
             else:
                 # Others (a peer pull, a checksum-named release file) keep their error.
