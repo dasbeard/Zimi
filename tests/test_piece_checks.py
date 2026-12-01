@@ -242,7 +242,7 @@ def _saved_verified_bytes(monkeypatch):
     real = srv._atomic_write_json
 
     def write(path, data, *a, **k):
-        if os.path.basename(path) == "downloads.json":
+        if path == lib._pending_downloads_path():
             saved.extend(p.get("verified_bytes") for p in data.get("pending", []))
         return real(path, data, *a, **k)
 

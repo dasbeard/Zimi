@@ -3852,6 +3852,11 @@ class _PieceCheck:
         """The index of the piece the byte at `pos` is in."""
         return pos // self.length
 
+    def mixed_piece_passed(self):
+        """Whether the piece begun before this download mirror sent the rest,
+        if there is one, has passed its check."""
+        return self.mixed_piece is None or self.verified > self.mixed_piece * self.length
+
     def start_again_at(self, pos):
         """Carry on from `pos`, where a piece starts, as if the file ended
         there."""
@@ -3899,8 +3904,8 @@ def _check_partial(dl, url, tmp_dest, metalink):
     mirror sent it.
     """
     have = os.path.getsize(tmp_dest) if os.path.exists(tmp_dest) else 0
-    saved = dl.get("_verified_bytes")
-    start = min(saved or 0, have)
+    verified_before = dl.get("_verified_bytes") or 0
+    start = min(verified_before, have)
     start -= start % metalink.piece_length  # a piece cut short is checked whole
     size = metalink.size or dl.get("size_bytes") or 0
     check = _PieceCheck(metalink, start, size)
@@ -3925,7 +3930,7 @@ def _check_partial(dl, url, tmp_dest, metalink):
         finally:
             dl["checking"] = False
     dl["_verified_bytes"] = check.verified
-    if check.verified != (saved or 0):
+    if check.verified != verified_before:
         _save_pending_downloads()  # so a restart need not check it again
     if check.pos > check.verified and dl.get("_tail_from") != url:
         check.mixed_piece = check.piece_of(check.verified)
@@ -4085,7 +4090,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
                 bad_piece = check.feed(chunk) if check else None
                 if check:
-                    if check.mixed_piece is None or check.verified > check.mixed_piece * check.length:
+                    if check.mixed_piece_passed():
                         dl["_tail_from"] = url  # the bytes after the last whole piece are this one's
                     else:
                         # A piece begun elsewhere is still unfinished: no one
