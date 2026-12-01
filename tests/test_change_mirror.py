@@ -117,6 +117,22 @@ def test_fastest_tests_the_mirrors_again_and_moves_to_the_fastest(download_mirro
     assert 2 * PIECE <= start < len(mirrors.body) and start % PIECE == 0, start
 
 
+def test_fastest_tests_the_mirrors_again_however_little_is_left_to_fetch(download_mirrors):
+    # Far less than 300 MB to fetch: a download starts in Kiwix's order with
+    # no probe, but a person asking for the fastest gets one.
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    _running_on(dl_id, us)
+    assert fr.requests == [], "a probe at the start"
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    row = _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert _active_host(row) == [fr.host]
+    assert fr.requests[0] == _PROBE, fr.requests
+
+
 def test_fastest_never_goes_back_to_a_dropped_mirror(download_mirrors, monkeypatch):
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 0)
     mirrors = download_mirrors(countries=("us", "nl", "fr"))

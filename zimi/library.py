@@ -4536,7 +4536,7 @@ def _download_thread(dl):
             move_to = dl.pop("_move_to", None)
             if move_to == "fastest":
                 # Every download mirror is timed again, and the fastest goes next.
-                dl["mirrors"] = _rank_download_mirrors(dl)
+                dl["mirrors"] = _rank_download_mirrors(dl, asked=True)
                 dropped = dl.get("_mirror_dropped", ())
                 move_to = next((u for u in dl["mirrors"] if u not in dropped), None)
             if move_to:
@@ -4684,8 +4684,10 @@ def _download_thread(dl):
                 pass
 
 
-def _rank_download_mirrors(dl):
+def _rank_download_mirrors(dl, asked=False):
     """The download's mirrors in the order to try them, from the probe.
+    `asked`: a person chose "Fastest (test again)", which probes however
+    little is left to fetch.
 
     A paused download is probed once it is resumed; a probe that Pause cut
     short measured too little to go on, so Resume probes again.
@@ -4720,6 +4722,7 @@ def _rank_download_mirrors(dl):
                 bytes_left=None if size is None else _bytes_left(dl["dest"], size),
                 stop=stop,
                 speeds=speeds,
+                asked=asked,
             )
         finally:
             dl["probing"] = False
