@@ -99,8 +99,11 @@ def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):
                 item = menu.locator(f'.ctx-item[data-url="{m.url}"]')
                 assert m.host in item.inner_text() and m.country.upper() in item.inner_text()
             # Each was timed by this download's probe: a speed and how long ago.
-            for m in (nl, fr):
-                assert "MB/s" in menu.locator(f'.ctx-item[data-url="{m.url}"]').inner_text()
+            # In MB/s as the download row counts them (MiB), to one decimal.
+            speeds = {r["url"]: r["speed_bps"] for r in download_status(dl_id)["mirrors"]}
+            for m in (us, nl, fr):  # us, fast on loopback, tells MB from MiB
+                shown = menu.locator(f'.ctx-item[data-url="{m.url}"]').inner_text()
+                assert f"{speeds[m.url] / 1048576:.1f} MB/s" in shown, (shown, speeds[m.url])
             dropped = menu.locator(f'.ctx-item[data-url="{us.url}"]')
             assert "disabled" in dropped.get_attribute("class")
             assert dropped.get_attribute("aria-disabled") == "true"
@@ -115,7 +118,8 @@ def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):
 
             lock.click()
             assert wait_for(lambda: download_status(dl_id)["mirror_locked"], timeout=5), "Lock sent nothing"
-            assert sent[-1] == {"id": dl_id, "mirror": on.url, "locked": True}, sent
+            # Lock alone: the server locks whichever is in use by then.
+            assert sent[-1] == {"id": dl_id, "locked": True}, sent
 
             # The row says it is locked once it has read the download again.
             pg.wait_for_function(
@@ -142,7 +146,7 @@ def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):
             assert wait_for(ticks_other, timeout=10, interval=0), "the menu never showed the move"
             menu.locator('[role="menuitemcheckbox"]').click()
             assert wait_for(lambda: not download_status(dl_id)["mirror_locked"], timeout=5), "Lock stayed on"
-            assert sent[-1] == {"id": dl_id, "mirror": other.url, "locked": False}, sent
+            assert sent[-1] == {"id": dl_id, "locked": False}, sent
 
             open_menu()
             menu.locator('[data-action="fastest"]').click()

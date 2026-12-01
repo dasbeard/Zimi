@@ -8032,7 +8032,8 @@ function _openChangeMirror(btn, id) {
     var off = r.state === 'failed' || r.state === 'dropped';
     var bits = [esc(r.host)];
     if (r.country) bits.push(esc(String(r.country).toUpperCase()));
-    if (r.speed_bps) bits.push(tH('dl_mirror_measured', {speed: (r.speed_bps / 1e6).toFixed(1), when: _relTime(r.measured_at)}));
+    // MB/s as the download row counts them (MiB), in the language's own digits.
+    if (r.speed_bps) bits.push(tH('dl_mirror_measured', {speed: fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}), when: _relTime(r.measured_at)}));
     if (off) bits.push(tH(r.state === 'dropped' ? 'dl_mirror_dropped' : 'dl_mirror_failed'));
     h += '<div class="ctx-item ctx-mirror' + (off ? ' disabled' : '') + '"' +
       (off ? ' aria-disabled="true"' : ' data-action="pick"') + ' data-url="' + escAttr(r.url) + '">' +
@@ -8046,7 +8047,9 @@ function _openChangeMirror(btn, id) {
   window._openMenuAt(h, r.left, r.bottom + 2, function(action, item) {
     if (action === 'fastest') _downloadAction('/manage/change-mirror', id, {mirror: 'fastest'});
     else if (action === 'pick') _downloadAction('/manage/change-mirror', id, {mirror: item.dataset.url});
-    else if (action === 'lock') _downloadAction('/manage/change-mirror', id, {mirror: active.url, locked: !dl.mirror_locked});
+    // Lock alone: the server locks whichever download mirror is in use by then,
+    // or the one a move asked for is going to.
+    else if (action === 'lock') _downloadAction('/manage/change-mirror', id, {locked: !dl.mirror_locked});
   });
 }
 
