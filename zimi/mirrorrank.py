@@ -18,7 +18,7 @@ PROBE_CAP_SECONDS = 10.0
 DEFAULT_PROBE_BYTES = 4 * 1024 * 1024
 
 
-def rank(urls, probe_bytes, bytes_left=None, stop=None):
+def rank(urls, probe_bytes, bytes_left=None, stop=None, speeds=None):
     """`urls` (download mirrors in Kiwix's order), fastest first.
 
     `bytes_left` is what the download still has to fetch (None: unknown).
@@ -28,6 +28,8 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None):
     set, Kiwix's order is returned as it is.
     `stop()` turning true (the download was cancelled or paused) ends the
     wait at once; already true, nothing is probed.
+    `speeds`, a dict, gets the bytes per second of each mirror the probe
+    timed.
     """
     from zimi import p2p
 
@@ -39,9 +41,11 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None):
         return urls
     if p2p.is_offline():  # ZIMI_OFFLINE: no request leaves for a probe
         return urls
-    speeds = _probe_all(urls, probe_bytes, stop)
-    timed = sorted((u for u in urls if speeds.get(u)), key=lambda u: -speeds[u])
-    return timed + [u for u in urls if not speeds.get(u)]
+    found = _probe_all(urls, probe_bytes, stop)
+    if speeds is not None:
+        speeds.update(found)
+    timed = sorted((u for u in urls if found.get(u)), key=lambda u: -found[u])
+    return timed + [u for u in urls if not found.get(u)]
 
 
 class _ProbeRun:

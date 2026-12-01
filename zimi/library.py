@@ -1361,6 +1361,10 @@ def _persist_pending_downloads():
                 # How much of the partial has passed its piece checks: a
                 # restart trusts it rather than read it all again.
                 "verified_bytes": dl.get("_verified_bytes"),
+                # The download mirror picked by hand (None: the ranking's
+                # choice), and whether it is locked.
+                "mirror": dl.get("_hand_picked"),
+                "mirror_locked": bool(dl.get("mirror_locked")),
             }
         )
     for filename in list(_kept_pending):
@@ -1450,7 +1454,11 @@ def resume_pending_downloads():
                 continue
             elif _is_trusted_kiwix_url(it.get("url", "")):
                 dl_id, err = _start_download(
-                    it["url"], it.get("size_bytes"), verified_bytes=it.get("verified_bytes")
+                    it["url"],
+                    it.get("size_bytes"),
+                    verified_bytes=it.get("verified_bytes"),
+                    mirror=it.get("mirror"),
+                    mirror_locked=it.get("mirror_locked"),
                 )
             else:
                 dl_id, err = _start_import(it["url"], it.get("size_bytes"))
@@ -1601,6 +1609,46 @@ def _switch_to_direct(dl_id):
             return "not_bt", 400
         dl["switch_direct"] = True
     return "switching", 200
+
+
+def _change_mirror(dl_id, mirror, locked=None):
+    """Move a running HTTP download to another of its download mirrors (a
+    mirror move). Returns (status, code).
+
+    status: "moving" | "not_found" | "already_done" | "not_http" | "not_listed"
+
+    Cooperative, like _switch_to_direct: sets a flag the read loop observes;
+    the download carries on from its verified bytes on the new mirror.
+    """
+    with _download_lock:
+        dl = _active_downloads.get(dl_id)
+        if not dl:
+            return "not_found", 404
+        if dl.get("done"):
+            return "already_done", 400
+        if dl.get("_source", "http") not in ("", "http") or not dl.get("_metalink"):
+            # Only a Kiwix HTTP download has download mirrors to move between.
+            return "not_http", 400
+        if mirror != "fastest" and (
+            mirror not in dl.get("mirrors", []) or mirror in dl.get("_mirror_dropped", ())
+        ):
+            # A download mirror that sent a bad piece is never asked again.
+            return "not_listed", 400
+        if mirror != dl.get("_mirror_url"):
+            dl["_move_to"] = mirror  # (the one in use, picked again, stays as it is)
+        if mirror == "fastest":
+            # The fastest is Zimi's pick, not a hand pick: nothing to lock.
+            dl["_hand_picked"] = None
+            dl["mirror_locked"] = False
+        else:
+            # Shown as the one in use at once, though a paused download moves
+            # only when it resumes.
+            dl["_mirror_url"] = mirror
+            dl["_hand_picked"] = mirror
+            if locked is not None:  # (left out: the lock stays as it is)
+                dl["mirror_locked"] = bool(locked)
+        _persist_pending_downloads()  # a restart keeps the pick and its lock
+    return "moving", 200
 
 
 KIWIX_OPDS_BASE = "https://library.kiwix.org/catalog/search"
@@ -3805,6 +3853,10 @@ PAUSE_SURVIVED_BUFFERS = 2
 # a restart to trust. Not after every piece: the file is rewritten whole.
 VERIFIED_SAVE_SECONDS = 30.0
 
+# What _download_from_url says when it left its download mirror for a mirror
+# move the person asked for, rather than for anything that mirror did.
+MIRROR_MOVE = "mirror move"
+
 DOWNLOAD_READ_TIMEOUT_SECONDS = 600
 DOWNLOAD_READ_BYTES = 65536  # asked of the connection at a time
 
@@ -4083,6 +4135,13 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                         survived_bytes = max(PAUSE_SURVIVED_BYTES, PAUSE_SURVIVED_BUFFERS * rcvbuf)
                 if dl.get("cancelled"):
                     break
+                if dl.get("_move_to"):
+                    # A mirror move: what is past the last whole piece checked
+                    # is cut off, and the next download mirror sends it again.
+                    if check:
+                        f.truncate(check.verified)
+                    resp.close()
+                    return False, MIRROR_MOVE
                 chunk = resp.read(DOWNLOAD_READ_BYTES)
                 if not chunk:
                     break
@@ -4464,12 +4523,25 @@ def _download_thread(dl):
                 # fail the download or cost a resumed one its bytes.
                 log.debug("mirror probe failed for %s: %r", dl["filename"], e)
             mirrors = dl["mirrors"] + [u for u in mirrors if u not in dl["mirrors"]]
+            hand_picked = dl.get("_hand_picked")
+            if hand_picked in dl["mirrors"]:
+                # Picked by hand before a restart: tried first, the ranking after.
+                mirrors = [hand_picked] + [u for u in mirrors if u != hand_picked]
         success = False
         last_error = None
         queue = list(mirrors)
         tried_again = False
         tries = 0
         while queue:
+            move_to = dl.pop("_move_to", None)
+            if move_to == "fastest":
+                # Every download mirror is timed again, and the fastest goes next.
+                dl["mirrors"] = _rank_download_mirrors(dl)
+                dropped = dl.get("_mirror_dropped", ())
+                move_to = next((u for u in dl["mirrors"] if u not in dropped), None)
+            if move_to:
+                # The chosen download mirror goes next; the rest keep their order.
+                queue = [move_to] + [u for u in queue if u != move_to]
             mirror_url = queue.pop(0)
             if dl.get("cancelled"):
                 dl["done"] = True
@@ -4479,6 +4551,11 @@ def _download_thread(dl):
             # The retry round below comes only after a first round of a .meta4 download.
             others_left = bool(queue) or (not tried_again and bool(dl.get("_metalink")))
             ok, err = _download_from_url(dl, mirror_url, tmp_dest, others_left=others_left)
+            if err == MIRROR_MOVE:
+                # Not its fault: it is not marked failed, and stays in the
+                # running after the rest, even in the last round.
+                queue.append(mirror_url)
+                continue
             if ok:
                 if err == "Cancelled":
                     dl["done"] = True
@@ -4488,6 +4565,11 @@ def _download_thread(dl):
                 break
             last_error = err
             log.warning("Mirror failed for %s: %s", dl["filename"], err)
+            if mirror_url == dl.get("_hand_picked"):
+                # Even a locked download mirror is left on an error or a bad
+                # piece; the hand pick, and its lock, end there.
+                dl["_hand_picked"] = None
+                dl["mirror_locked"] = False
             # Still a download mirror (a later move may try it again), but
             # at the back of the list and marked as having failed.
             dl.setdefault("_mirror_failed", set()).add(mirror_url)
@@ -4625,18 +4707,29 @@ def _rank_download_mirrors(dl):
             stopped = stopped or bool(dl.get("cancelled") or dl.get("paused"))
             return stopped
 
+        # One that sent a bad piece is never asked again this download, not
+        # even for a probe: it stays at the back.
+        dropped = dl.get("_mirror_dropped", ())
+        usable = [u for u in dl["mirrors"] if u not in dropped]
+        speeds = {}
         dl["probing"] = True
         try:
             ranked = mirrorrank.rank(
-                dl["mirrors"],
+                usable,
                 metalink.piece_length or mirrorrank.DEFAULT_PROBE_BYTES,
                 bytes_left=None if size is None else _bytes_left(dl["dest"], size),
                 stop=stop,
+                speeds=speeds,
             )
         finally:
             dl["probing"] = False
+        # This download's own measurements, for the Change mirror menu.
+        measured_at = time.time()
+        dl.setdefault("_probe_speeds", {}).update(
+            (url, (bps, measured_at)) for url, bps in speeds.items()
+        )
         if dl.get("cancelled") or not stopped:
-            return ranked
+            return ranked + [u for u in dl["mirrors"] if u in dropped]
 
 
 def _fetch_mirrors(meta4_url):
@@ -4884,7 +4977,9 @@ def _offline_refusal():
     return OFFLINE_DOWNLOAD_ERROR if _p2p.is_offline() else None
 
 
-def _start_download(url, size_bytes=None, actor=None, verified_bytes=None):
+def _start_download(
+    url, size_bytes=None, actor=None, verified_bytes=None, mirror=None, mirror_locked=None
+):
     """Start a background download via urllib. Returns (download_id, error).
 
     If the concurrent-download cap is reached, the download is queued.
@@ -4895,6 +4990,9 @@ def _start_download(url, size_bytes=None, actor=None, verified_bytes=None):
     hour later, on a thread that never saw the request.
     `verified_bytes`: how much of its partial file a download resumed after a
     restart had already checked against its piece checksums.
+    `mirror`, `mirror_locked`: the download mirror picked by hand before a
+    restart, tried first if its .meta4 still lists it, and whether it is
+    locked.
     """
     refused = _offline_refusal()
     if refused:
@@ -4937,6 +5035,9 @@ def _start_download(url, size_bytes=None, actor=None, verified_bytes=None):
         extra["_meta4"] = meta4_url
     if isinstance(verified_bytes, int) and verified_bytes > 0:
         extra["_verified_bytes"] = verified_bytes
+    if isinstance(mirror, str) and mirror:
+        extra["_hand_picked"] = mirror
+        extra["mirror_locked"] = mirror_locked is True
     # A download that is a renamed ZIM's successor replaces the old file.
     old_path = _renames.replaced_by(_srv._extract_zim_date(filename)[0])
     if old_path and os.path.isfile(old_path):
@@ -5065,12 +5166,14 @@ def _start_import(url, size_bytes=None, actor=None):
 
 def _mirror_rows(dl):
     """The download's mirrors as the downloads status reports them: each
-    download mirror, its country, and whether it is the one in use."""
+    download mirror, its country, whether it is the one in use, and the speed
+    this download's probe measured for it."""
     current = dl.get("_mirror_url")
     failed = dl.get("_mirror_failed", ())
     dropped = dl.get("_mirror_dropped", ())
     metalink = dl.get("_metalink")
     country = {m.url: m.country for m in metalink.mirrors} if metalink else {}
+    measured = dl.get("_probe_speeds", {})
     return [
         {
             "url": url,
@@ -5081,8 +5184,8 @@ def _mirror_rows(dl):
             else "active"
             if url == current
             else "failed" if url in failed else "ready",
-            "speed_bps": None,
-            "measured_at": None,
+            "speed_bps": round(measured[url][0]) if url in measured else None,
+            "measured_at": measured[url][1] if url in measured else None,
             "reason": "bad_piece" if url in dropped else None,
         }
         for url in dl.get("mirrors", [])
@@ -5121,6 +5224,7 @@ def _get_downloads():
                     "mirror_host": mirror_host,
                     "mirror_count": mirror_count,
                     "mirrors": _mirror_rows(dl),
+                    "mirror_locked": bool(dl.get("mirror_locked")),
                     "probing": bool(dl.get("probing")),
                     "size_bytes": size,
                     "total_bytes": total,
@@ -5151,6 +5255,7 @@ def _get_downloads():
                     "mirror_host": "",
                     "mirror_count": len(dl.get("mirrors", [])),
                     "mirrors": [],
+                    "mirror_locked": False,
                     "probing": False,
                     "size_bytes": 0,
                     "total_bytes": dl.get("size_bytes") or 0,

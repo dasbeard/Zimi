@@ -7042,6 +7042,23 @@ def handle_manage_post(handler, parsed, data):
             return handler._json(400, {"error": "Download is not using BitTorrent"})
         return handler._json(code, {"status": status, "id": dl_id})
 
+    elif parsed.path == "/manage/change-mirror":
+        # Move a running HTTP download to another of its download mirrors,
+        # or to the fastest by a fresh probe; Lock keeps a hand-picked one.
+        dl_id = data.get("id", "")
+        from zimi.library import _change_mirror
+
+        status, code = _change_mirror(dl_id, data.get("mirror"), data.get("locked"))
+        if status == "not_found":
+            return handler._json(404, {"error": "Download not found"})
+        if status == "already_done":
+            return handler._json(400, {"error": "Download already finished"})
+        if status == "not_http":
+            return handler._json(400, {"error": "Download is not using download mirrors"})
+        if status == "not_listed":
+            return handler._json(400, {"error": "Not one of this download's download mirrors"})
+        return handler._json(code, {"status": status, "id": dl_id})
+
     elif parsed.path == "/manage/clear-downloads":
         with _srv._download_lock:
             to_remove = [k for k, v in _srv._active_downloads.items() if v.get("done")]
