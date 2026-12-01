@@ -1349,9 +1349,19 @@ def _persist_pending_downloads():
                 # A download that names its file's checksum keeps it across a restart, so the resumed file is
                 # still checked (Almanac HD's release file).
                 "sha256": dl.get("_sha256") or None,
+                # How much of the partial has passed its piece checks: a
+                # restart trusts it rather than read it all again.
+                "verified_bytes": dl.get("_verified_bytes"),
             }
         )
     _srv._atomic_write_json(_pending_downloads_path(), {"pending": items})
+
+
+def _save_pending_downloads():
+    """Save the pending downloads now, from a thread that does not hold
+    _download_lock."""
+    with _download_lock:
+        _persist_pending_downloads()
 
 
 def resume_pending_downloads():
@@ -1425,7 +1435,9 @@ def resume_pending_downloads():
                 log.info("Not resuming %s while offline", filename)
                 continue
             elif _is_trusted_kiwix_url(it.get("url", "")):
-                dl_id, err = _start_download(it["url"], it.get("size_bytes"))
+                dl_id, err = _start_download(
+                    it["url"], it.get("size_bytes"), verified_bytes=it.get("verified_bytes")
+                )
             else:
                 dl_id, err = _start_import(it["url"], it.get("size_bytes"))
             if dl_id:
@@ -2935,6 +2947,21 @@ _exiting = False
 def note_exiting():
     global _exiting
     _exiting = True
+    # How far each download's piece checks got is saved now and then, not
+    # after every piece; leaving saves the latest. Only then: with nothing
+    # running, the file may hold downloads a restart has yet to resume. A
+    # lock held elsewhere at exit must not hang the exit.
+    if _download_lock.acquire(timeout=2):
+        try:
+            if any(
+                "_verified_bytes" in dl and not dl.get("done")
+                for dl in _active_downloads.values()
+            ):
+                _persist_pending_downloads()
+        except Exception as e:
+            log.debug("Could not save pending downloads at exit: %s", e)
+        finally:
+            _download_lock.release()
 
 
 # How many engines one download will try before HTTP: the first, and the
@@ -3768,6 +3795,10 @@ PAUSE_SURVIVED_BYTES = 8 * 1024 * 1024
 # for fast, distant links buffers more than the default allows for.
 PAUSE_SURVIVED_BUFFERS = 2
 
+# How often a running download saves how far its piece checks have got, for
+# a restart to trust. Not after every piece: the file is rewritten whole.
+VERIFIED_SAVE_SECONDS = 30.0
+
 DOWNLOAD_READ_TIMEOUT_SECONDS = 600
 DOWNLOAD_READ_BYTES = 65536  # asked of the connection at a time
 
@@ -4004,6 +4035,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
         check.size = total
     if check:
         dl["_tail_from"] = url  # the bytes after the last whole piece are this one's
+    next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
     bad_piece = None  # where a piece that failed its checksum starts
     try:
         with open(tmp_dest, mode) as f:
@@ -4011,6 +4043,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 # Pause = freeze the read loop without releasing the slot. The
                 # user can pause some active downloads to give bandwidth to
                 # another.
+                if check and dl.get("paused"):
+                    _save_pending_downloads()  # a pause may be the last of this run
                 if _wait_while_paused(dl):
                     after_pause, since_pause = True, 0
                     if can_resume and sock is not None:
@@ -4030,6 +4064,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 bad_piece = check.feed(chunk) if check else None
                 if check:
                     dl["_verified_bytes"] = check.verified
+                    if time.monotonic() >= next_save:
+                        next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
+                        _save_pending_downloads()
                 if bad_piece is not None:
                     # Cut the bad piece off; another download mirror sends it.
                     f.truncate(bad_piece)
@@ -4374,6 +4411,13 @@ def _download_thread(dl):
             dl["checking"] = (
                 False  # HTTP verifies nothing; the row must not say it does
             )
+
+        # A partial file already here is checked against the piece checksums
+        # (past what was verified before a restart) before anything more is
+        # fetched, so the probe sees what is really left.
+        metalink = _piece_checksums(dl)
+        if metalink:
+            _check_partial(dl, None, tmp_dest, metalink)
 
         # The download mirrors, fastest first by the mirror probe (Kiwix's
         # order when there is nothing to probe); the direct URL (a redirector
@@ -4806,7 +4850,7 @@ def _offline_refusal():
     return OFFLINE_DOWNLOAD_ERROR if _p2p.is_offline() else None
 
 
-def _start_download(url, size_bytes=None, actor=None):
+def _start_download(url, size_bytes=None, actor=None, verified_bytes=None):
     """Start a background download via urllib. Returns (download_id, error).
 
     If the concurrent-download cap is reached, the download is queued.
@@ -4815,6 +4859,8 @@ def _start_download(url, size_bytes=None, actor=None):
     `actor` is whoever asked for it (None = the server did), carried on the
     record so the activity journal can say who when the transfer lands — an
     hour later, on a thread that never saw the request.
+    `verified_bytes`: how much of its partial file a download resumed after a
+    restart had already checked against its piece checksums.
     """
     refused = _offline_refusal()
     if refused:
@@ -4855,6 +4901,8 @@ def _start_download(url, size_bytes=None, actor=None):
     extra = {"_activity": {"actor": actor}}
     if meta4_url:
         extra["_meta4"] = meta4_url
+    if isinstance(verified_bytes, int) and verified_bytes > 0:
+        extra["_verified_bytes"] = verified_bytes
     # A download that is a renamed ZIM's successor replaces the old file.
     old_path = _renames.replaced_by(_srv._extract_zim_date(filename)[0])
     if old_path and os.path.isfile(old_path):

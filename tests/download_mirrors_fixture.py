@@ -23,6 +23,8 @@ Per mirror, a test can set:
   - `fail_delay`: seconds to wait before a `fail_status` answer,
   - `redirect_to`: answer with a redirect to this URL (Kiwix's redirector
     sending the download on to one of its download mirrors),
+  - `meta4_gate`: a threading.Event the `.meta4` answer waits for (a test
+    acts on a download before it has read its .meta4),
 and read `requests` (the Range header of every request it received),
 `abandoned` (how many replies the reader hung up on before their end) and
 `sent` (bytes written on the latest reply).
@@ -94,6 +96,7 @@ class FakeMirror:
         self.fail_delay = 0.0  # seconds to wait before a fail_status answer
         self.redirect_to = None  # answer with a 302 to this URL
         self.meta4 = None  # bytes served at <file>.meta4, set by the fixture
+        self.meta4_gate = None  # an Event the .meta4 answer waits for
         self.requests = []
         self.abandoned = 0  # replies the reader hung up on before their end
         self.sent = 0  # bytes written on the latest reply
@@ -105,6 +108,8 @@ class FakeMirror:
 
             def do_GET(self):
                 if mirror.meta4 is not None and self.path.endswith(".meta4"):
+                    if mirror.meta4_gate is not None:
+                        mirror.meta4_gate.wait(30)
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(mirror.meta4)))
                     self.end_headers()
@@ -376,3 +381,30 @@ def manage_post(path, **data):
         server.shutdown()
         server.server_close()
 
+
+def restart_with_partial(mirrors, partial, **saved):
+    """A partial file on disk and a pending-download record, as a stopped Zimi
+    leaves them (`saved` adds to the record), then the restart's resume.
+    Returns the resumed download's id."""
+    import json
+
+    import zimi.library as lib
+    import zimi.server as srv
+
+    with open(os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp"), "wb") as f:
+        f.write(partial)
+    record = {
+        "url": mirrors.meta4_url,
+        "filename": mirrors.filename,
+        "size_bytes": len(mirrors.body),
+        "source": "",
+        "peer_name": "",
+        "sha256": None,
+        **saved,
+    }
+    with open(os.path.join(srv.ZIMI_DATA_DIR, "downloads.json"), "w") as f:
+        json.dump({"pending": [record]}, f)
+    assert lib.resume_pending_downloads() == 1
+    return next(
+        i for i, d in lib._active_downloads.items() if d["filename"] == mirrors.filename
+    )
