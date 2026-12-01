@@ -671,3 +671,67 @@ def test_a_mirror_that_starts_the_file_again_is_blamed_for_every_piece_it_sends(
     assert us.requests == [f"bytes={cut}-"], us.requests
     assert nl.requests == [f"bytes={2 * PIECE}-"], nl.requests
     assert _states(row)[us.host] == ("dropped", "bad_piece")
+
+
+def test_a_mirror_cut_off_inside_a_piece_begun_before_the_restart_is_not_blamed_for_its_start(
+    download_mirrors,
+):
+    # The first half of piece 4 is wrong and from before the restart. us
+    # sends part of the second half, breaks off, and in the retry round sends
+    # the rest: the piece is still partly someone else's, so it is fetched
+    # again whole and no one is dropped.
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    body = mirrors.body
+    cut = 4 * PIECE + PIECE // 2
+    partial = body[: 4 * PIECE] + _flipped(body[4 * PIECE : cut])
+    us.drop_after = PIECE // 4
+    nl.fail_first = 1
+    mirrors.origin.fail_status = 503
+    row = _finish(restart_with_partial(mirrors, partial, verified_bytes=4 * PIECE))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == body
+    assert us.requests[:2] == [f"bytes={cut}-", f"bytes={cut + PIECE // 4}-"], us.requests
+    assert f"bytes={4 * PIECE}-" in us.requests + nl.requests
+    assert all(r["state"] != "dropped" for r in row["mirrors"]), _states(row)
+
+
+def test_going_on_from_a_partial_whose_check_found_nothing_new_saves_nothing(
+    download_mirrors, monkeypatch
+):
+    # The partial ends inside a piece: each mirror tried checks that piece
+    # again, but no more is verified, so the file is not written again.
+    import threading
+
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
+    saved = _saved_verified_bytes(monkeypatch)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.fail_status = 503
+    mirrors.origin.meta4_gate = threading.Event()  # the resume saves before the check
+    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE + PIECE // 2], verified_bytes=4 * PIECE)
+    resumed = len(saved)
+    mirrors.origin.meta4_gate.set()
+    assert _finish(dl_id)["error"] is None
+    assert nl.requests == [f"bytes={4 * PIECE + PIECE // 2}-"], nl.requests
+    assert saved[resumed:] == [], f"saved again with nothing new verified: {saved[resumed:]}"
+
+
+def test_once_the_piece_begun_before_the_restart_passes_the_mirror_owns_what_it_sends_next(
+    download_mirrors,
+):
+    # Piece 2 is half on disk from before the restart, and good. us finishes
+    # it, sends half of piece 3 wrong and breaks off; in the retry round it
+    # sends the rest of piece 3. All of piece 3 came from us: us is dropped.
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    cut = 2 * PIECE + PIECE // 2
+    us.corrupt_piece = 3
+    us.drop_after = PIECE
+    nl.fail_first = 1
+    mirrors.origin.fail_status = 503
+    row = _finish(restart_with_partial(mirrors, mirrors.body[:cut], verified_bytes=2 * PIECE))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert us.requests == [f"bytes={cut}-", f"bytes={cut + PIECE}-"], us.requests
+    assert _states(row)[us.host] == ("dropped", "bad_piece")
