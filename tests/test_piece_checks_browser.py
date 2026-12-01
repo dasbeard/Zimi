@@ -18,10 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from download_mirrors_fixture import (  # noqa: E402,F401
     PIECE,
     download_mirrors,
-    download_status,
-    manage_post,
-    restart_with_partial,
-    wait_for,
+    restart_paused_in_its_check,
 )
 
 PHONE = {"width": 390, "height": 844}
@@ -51,12 +48,8 @@ def test_the_row_says_verifying_while_a_partial_from_before_piece_checks_is_chec
 
     base, download_mirrors = served
     mirrors = download_mirrors(countries=("us", "nl"))
-    mirrors.origin.meta4_gate = threading.Event()
-    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE])  # no verified_bytes
-    # Paused before it reads its .meta4, it holds in the check: the row stays put.
-    manage_post("/manage/pause", id=dl_id)
-    mirrors.origin.meta4_gate.set()
-    assert wait_for(lambda: download_status(dl_id)["checking"], timeout=10)
+    # Paused in the check of a partial with no verified_bytes: the row stays put.
+    dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 4 * PIECE])
 
     with sync_playwright() as pw:
         br = pw.chromium.launch()

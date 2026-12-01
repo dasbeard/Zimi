@@ -3845,7 +3845,18 @@ class _PieceCheck:
         self.size = size  # the file's length; 0 when unknown
         self.pos = start  # where the next byte fed lands in the file
         self.verified = start  # the file is proven good up to here
-        self.mixed = None  # a piece begun before this mirror sent the rest
+        self.mixed_piece = None  # a piece begun before this download mirror sent the rest
+        self._sha = hashlib.sha1()
+
+    def piece_of(self, pos):
+        """The index of the piece the byte at `pos` is in."""
+        return pos // self.length
+
+    def start_again_at(self, pos):
+        """Carry on from `pos`, where a piece starts, as if the file ended
+        there."""
+        self.pos = self.verified = pos
+        self.mixed_piece = None
         self._sha = hashlib.sha1()
 
     def feed(self, data):
@@ -3853,7 +3864,7 @@ class _PieceCheck:
         that fails its checksum starts, or None."""
         view = memoryview(data)
         while view:
-            end = (self.pos // self.length + 1) * self.length
+            end = (self.piece_of(self.pos) + 1) * self.length
             if self.size:
                 end = min(end, self.size)
             part = view[: end - self.pos]
@@ -3861,7 +3872,7 @@ class _PieceCheck:
             self.pos += len(part)
             view = view[len(part) :]
             if self.pos == end:
-                index = (end - 1) // self.length
+                index = self.piece_of(end - 1)
                 good = index >= len(self.hashes) or self._sha.hexdigest() == self.hashes[index]
                 self._sha = hashlib.sha1()
                 if not good:
@@ -3908,7 +3919,7 @@ def _check_partial(dl, url, tmp_dest, metalink):
                     dl["downloaded_bytes"] = check.pos
                     if bad is not None:
                         os.truncate(tmp_dest, bad)
-                        check = _PieceCheck(metalink, bad, size)
+                        check.start_again_at(bad)
                         break
         finally:
             dl["checking"] = False
@@ -3916,7 +3927,7 @@ def _check_partial(dl, url, tmp_dest, metalink):
     if have > start:
         _save_pending_downloads()  # so a restart need not check it again
     if check.pos > check.verified and dl.get("_tail_from") != url:
-        check.mixed = check.verified // check.length
+        check.mixed_piece = check.piece_of(check.verified)
     return check
 
 
@@ -4039,8 +4050,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
         return after_pause and can_resume and not dl.get("cancelled")
 
     if check and mode == "wb":
-        check = _PieceCheck(metalink, 0, total or check.size)  # the file starts again
-        dl["_verified_bytes"] = 0
+        check.start_again_at(0)  # the file starts again
+        check.size = total or check.size
+        dl["_verified_bytes"] = check.verified
         _save_pending_downloads()  # what was verified is being written over
     elif check and total:
         check.size = total
@@ -4097,8 +4109,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
             return _download_from_url(dl, url, tmp_dest, True, others_left)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     resp.close()
-    if bad_piece is not None and bad_piece // check.length == check.mixed:
-        # Part of the piece was there before this mirror sent the rest: no
+    if bad_piece is not None and check.piece_of(bad_piece) == check.mixed_piece:
+        # Part of the piece was there before this download mirror sent the rest: no
         # telling who sent it wrong. It is fetched again from here, whole.
         return _download_from_url(dl, url, tmp_dest, asked_again, others_left)
     if bad_piece is not None:

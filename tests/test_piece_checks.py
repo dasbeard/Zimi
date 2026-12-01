@@ -23,6 +23,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     download_mirrors,
     fake_zim,
     download_status,
+    restart_paused_in_its_check,
     restart_with_partial,
     wait_for,
 )
@@ -49,6 +50,39 @@ def _finished_bytes(mirrors):
 
     with open(os.path.join(srv.ZIM_DIR, mirrors.filename), "rb") as f:
         return f.read()
+
+
+def _pending_path():
+    import zimi.server as srv
+
+    return os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
+
+
+def _pending_on_disk():
+    import json
+
+    with open(_pending_path()) as f:
+        return json.load(f)
+
+
+def _write_pending(*entries):
+    import json
+
+    with open(_pending_path(), "w") as f:
+        json.dump({"pending": list(entries)}, f)
+
+
+# A pending download as a stopped Zimi leaves it, for a file no test serves.
+_ELSEWHERE = {"url": "https://download.kiwix.org/zim/a_2026-01.zim", "filename": "a_2026-01.zim"}
+
+
+def _kept_for_a_later_run(monkeypatch, entry):
+    """Zimi restarted offline: `entry` waits in the pending downloads for a
+    run that may use the internet. Back online once this returns."""
+    _write_pending(entry)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    monkeypatch.delenv("ZIMI_OFFLINE")
 
 
 def _states(row):
@@ -187,20 +221,13 @@ def test_after_a_restart_the_download_trusts_its_verified_bytes_and_checks_the_r
 def test_a_partial_from_before_piece_checks_is_checked_from_the_start_and_says_so(
     download_mirrors,
 ):
-    import threading
-
     from download_mirrors_fixture import manage_post
 
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     body = mirrors.body
     partial = body[:PIECE] + _flipped(body[PIECE : 2 * PIECE]) + body[2 * PIECE : 4 * PIECE + PIECE // 2]
-    mirrors.origin.meta4_gate = threading.Event()
-    dl_id = restart_with_partial(mirrors, partial)  # a record with no verified_bytes
-    # Paused before it has read its .meta4: it holds once the check begins.
-    manage_post("/manage/pause", id=dl_id)
-    mirrors.origin.meta4_gate.set()
-    assert wait_for(lambda: download_status(dl_id)["checking"]), "the row never said checking"
+    dl_id = restart_paused_in_its_check(mirrors, partial)  # a record with no verified_bytes
     assert download_status(dl_id)["total_bytes"] == len(body)  # what the bar counts toward
     assert us.requests == [] and nl.requests == []
     manage_post("/manage/resume", id=dl_id)
@@ -280,32 +307,16 @@ def test_leaving_with_nothing_running_keeps_downloads_still_to_resume(
 ):
     # Zimi started offline: the restart kept its pending download in the file
     # for a later run, and nothing is running when it leaves.
-    import json
-
-    import zimi.server as srv
-
     monkeypatch.setattr(lib, "_exiting", False)
-    path = os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
-    pending = {"pending": [{"url": "https://download.kiwix.org/zim/a_2026-01.zim", "filename": "a_2026-01.zim"}]}
-    with open(path, "w") as f:
-        json.dump(pending, f)
+    _write_pending(_ELSEWHERE)
     lib.note_exiting()
-    with open(path) as f:
-        assert json.load(f) == pending
+    assert _pending_on_disk() == {"pending": [_ELSEWHERE]}
 
 
 def test_cancelling_during_the_check_stops_it(download_mirrors):
-    import threading
-
-    from download_mirrors_fixture import manage_post
-
     mirrors = download_mirrors(countries=("us",))
     partial = mirrors.body[: 4 * PIECE]
-    mirrors.origin.meta4_gate = threading.Event()
-    dl_id = restart_with_partial(mirrors, partial)
-    manage_post("/manage/pause", id=dl_id)
-    mirrors.origin.meta4_gate.set()
-    assert wait_for(lambda: download_status(dl_id)["checking"])
+    dl_id = restart_paused_in_its_check(mirrors, partial)
     assert lib._cancel_download(dl_id)[0] == "cancelling"
     row = _finish(dl_id)
     assert row["error"] == "Cancelled"
@@ -439,20 +450,12 @@ def test_leaving_after_a_download_finished_keeps_downloads_still_to_resume(
 ):
     # A finished download stays in the list for a while; it has nothing left
     # to save, so leaving rewrites nothing.
-    import json
-
-    import zimi.server as srv
-
     monkeypatch.setattr(lib, "_exiting", False)
     mirrors = download_mirrors(countries=("us",))
     _finish(_start(mirrors))
-    path = os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
-    pending = {"pending": [{"url": "https://download.kiwix.org/zim/a_2026-01.zim", "filename": "a_2026-01.zim"}]}
-    with open(path, "w") as f:
-        json.dump(pending, f)
+    _write_pending(_ELSEWHERE)
     lib.note_exiting()
-    with open(path) as f:
-        assert json.load(f) == pending
+    assert _pending_on_disk() == {"pending": [_ELSEWHERE]}
 
 
 def test_saved_verified_bytes_past_a_partial_cut_inside_a_piece_go_on_from_that_piece(
@@ -583,24 +586,12 @@ def test_a_download_kept_for_a_later_run_stays_in_the_file_while_others_come_and
     # Zimi restarted offline: the pending download waits for a run that may
     # use the internet. Downloads started and finished meanwhile, and their
     # saves, leave it there.
-    import json
-
-    import zimi.server as srv
-
     monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 0.1)
-    path = os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
-    later = {"url": "https://download.kiwix.org/zim/a_2026-01.zim", "filename": "a_2026-01.zim"}
-    with open(path, "w") as f:
-        json.dump({"pending": [later]}, f)
-    monkeypatch.setenv("ZIMI_OFFLINE", "1")
-    assert lib.resume_pending_downloads() == 0
-    monkeypatch.delenv("ZIMI_OFFLINE")
+    _kept_for_a_later_run(monkeypatch, _ELSEWHERE)
     mirrors = download_mirrors(countries=("us",))
     mirrors.mirrors[0].chunk_delay = 0.01
     assert _finish(_start(mirrors))["error"] is None
-    with open(path) as f:
-        filenames = [p.get("filename") for p in json.load(f)["pending"]]
-    assert filenames == [later["filename"]], filenames
+    assert _pending_on_disk() == {"pending": [_ELSEWHERE]}
 
 
 def test_leaving_while_the_download_list_is_held_does_not_hang(download_mirrors, monkeypatch):
@@ -650,18 +641,8 @@ def test_the_check_of_a_partial_says_how_far_it_has_got(download_mirrors, monkey
 def test_a_download_kept_for_a_later_run_and_started_again_is_gone_once_it_finishes(
     download_mirrors, monkeypatch
 ):
-    import json
-
-    import zimi.server as srv
-
     mirrors = download_mirrors(countries=("us",))
-    path = os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
-    later = {"url": mirrors.meta4_url, "filename": mirrors.filename}
-    with open(path, "w") as f:
-        json.dump({"pending": [later]}, f)
-    monkeypatch.setenv("ZIMI_OFFLINE", "1")
-    assert lib.resume_pending_downloads() == 0
-    monkeypatch.delenv("ZIMI_OFFLINE")
+    _kept_for_a_later_run(monkeypatch, {"url": mirrors.meta4_url, "filename": mirrors.filename})
     dl_id = _start(mirrors)
     assert _finish(dl_id)["error"] is None
     # The finished row leaves the list an hour on; the next save still has
@@ -670,5 +651,23 @@ def test_a_download_kept_for_a_later_run_and_started_again_is_gone_once_it_finis
     lib._get_downloads()
     assert dl_id not in lib._active_downloads
     lib._save_pending_downloads()
-    with open(path) as f:
-        assert json.load(f)["pending"] == []
+    assert _pending_on_disk() == {"pending": []}
+
+
+def test_a_mirror_that_starts_the_file_again_is_blamed_for_every_piece_it_sends(
+    download_mirrors,
+):
+    # The partial ends half-way through piece 2, its tail from before the
+    # restart. us ignores the Range and sends the whole file, piece 2 wrong:
+    # all of it is us's, so us is dropped at once and nl sends the rest.
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    cut = 2 * PIECE + PIECE // 2
+    us.no_range = True
+    us.corrupt_piece = 2
+    row = _finish(restart_with_partial(mirrors, mirrors.body[:cut], verified_bytes=2 * PIECE))
+    assert row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert us.requests == [f"bytes={cut}-"], us.requests
+    assert nl.requests == [f"bytes={2 * PIECE}-"], nl.requests
+    assert _states(row)[us.host] == ("dropped", "bad_piece")

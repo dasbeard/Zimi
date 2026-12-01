@@ -386,6 +386,20 @@ def manage_post(path, **data):
         server.server_close()
 
 
+def restart_paused_in_its_check(mirrors, partial, **saved):
+    """restart_with_partial, paused before the download has read its .meta4:
+    it holds in its check of the partial. Returns the download's id once its
+    row says it is checking."""
+    import threading
+
+    mirrors.origin.meta4_gate = threading.Event()
+    dl_id = restart_with_partial(mirrors, partial, **saved)
+    manage_post("/manage/pause", id=dl_id)
+    mirrors.origin.meta4_gate.set()
+    assert wait_for(lambda: download_status(dl_id)["checking"]), "the row never said checking"
+    return dl_id
+
+
 def restart_with_partial(mirrors, partial, **saved):
     """A partial file on disk and a pending-download record, as a stopped Zimi
     leaves them (`saved` adds to the record), then the restart's resume.
