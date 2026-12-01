@@ -386,16 +386,24 @@ def manage_post(path, **data):
         server.server_close()
 
 
+def restart_held_at_its_meta4(mirrors, partial, **saved):
+    """restart_with_partial, with the download held before it has read its
+    .meta4 (so before its check of the partial, and after the restart has
+    saved the pending downloads). Returns the download's id and the Event
+    whose set() lets it go on."""
+    import threading
+
+    gate = mirrors.origin.meta4_gate = threading.Event()
+    return restart_with_partial(mirrors, partial, **saved), gate
+
+
 def restart_paused_in_its_check(mirrors, partial, **saved):
     """restart_with_partial, paused before the download has read its .meta4:
     it holds in its check of the partial. Returns the download's id once its
     row says it is checking."""
-    import threading
-
-    mirrors.origin.meta4_gate = threading.Event()
-    dl_id = restart_with_partial(mirrors, partial, **saved)
+    dl_id, gate = restart_held_at_its_meta4(mirrors, partial, **saved)
     manage_post("/manage/pause", id=dl_id)
-    mirrors.origin.meta4_gate.set()
+    gate.set()
     assert wait_for(lambda: download_status(dl_id)["checking"]), "the row never said checking"
     return dl_id
 
@@ -420,7 +428,7 @@ def restart_with_partial(mirrors, partial, **saved):
         "sha256": None,
         **saved,
     }
-    with open(os.path.join(srv.ZIMI_DATA_DIR, "downloads.json"), "w") as f:
+    with open(lib._pending_downloads_path(), "w") as f:
         json.dump({"pending": [record]}, f)
     assert lib.resume_pending_downloads() == 1
     return next(

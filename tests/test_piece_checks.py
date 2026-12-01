@@ -23,6 +23,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     download_mirrors,
     fake_zim,
     download_status,
+    restart_held_at_its_meta4,
     restart_paused_in_its_check,
     restart_with_partial,
     wait_for,
@@ -52,23 +53,17 @@ def _finished_bytes(mirrors):
         return f.read()
 
 
-def _pending_path():
-    import zimi.server as srv
-
-    return os.path.join(srv.ZIMI_DATA_DIR, "downloads.json")
-
-
 def _pending_on_disk():
     import json
 
-    with open(_pending_path()) as f:
+    with open(lib._pending_downloads_path()) as f:
         return json.load(f)
 
 
 def _write_pending(*entries):
     import json
 
-    with open(_pending_path(), "w") as f:
+    with open(lib._pending_downloads_path(), "w") as f:
         json.dump({"pending": list(entries)}, f)
 
 
@@ -269,7 +264,7 @@ def test_verified_bytes_are_saved_now_and_then_not_after_every_piece(
     during = [v for v in saved if v and v < len(body)]
     assert len(set(during)) >= 2, f"saved only {saved} while it ran"
     # One save per 0.3 s it ran, however slow the machine: not one per piece.
-    assert len(during) <= ran / 0.3 + 2, f"{len(during)} saves in {ran:.1f} s"
+    assert len(during) <= ran / lib.VERIFIED_SAVE_SECONDS + 2, f"{len(during)} saves in {ran:.1f} s"
     assert all(v % PIECE == 0 for v in during), during
 
 
@@ -507,14 +502,11 @@ def test_a_partial_from_before_piece_checks_is_read_back_once_whichever_mirrors_
 def test_a_partial_from_before_piece_checks_has_its_check_saved_once_done(
     download_mirrors, monkeypatch
 ):
-    import threading
-
     monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
     saved = _saved_verified_bytes(monkeypatch)
     mirrors = download_mirrors(countries=("us",))
-    mirrors.origin.meta4_gate = threading.Event()  # the resume saves before the check
-    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE + PIECE // 2])
-    mirrors.origin.meta4_gate.set()
+    dl_id, gate = restart_held_at_its_meta4(mirrors, mirrors.body[: 4 * PIECE + PIECE // 2])
+    gate.set()
     _finish(dl_id)
     assert 4 * PIECE in saved, f"the check was never saved: {saved}"
 
@@ -618,12 +610,9 @@ def test_leaving_while_the_download_list_is_held_does_not_hang(download_mirrors,
 
 
 def test_the_check_of_a_partial_says_how_far_it_has_got(download_mirrors, monkeypatch):
-    import threading
-
     monkeypatch.setattr(lib, "_SHA_CHUNK", PIECE)  # a read per piece
     mirrors = download_mirrors(countries=("us",))
-    mirrors.origin.meta4_gate = threading.Event()
-    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE])
+    dl_id, gate = restart_held_at_its_meta4(mirrors, mirrors.body[: 4 * PIECE])
     seen = []
     real_wait = lib._wait_while_paused
 
@@ -633,7 +622,7 @@ def test_the_check_of_a_partial_says_how_far_it_has_got(download_mirrors, monkey
         return real_wait(dl)
 
     monkeypatch.setattr(lib, "_wait_while_paused", wait)
-    mirrors.origin.meta4_gate.set()
+    gate.set()
     assert _finish(dl_id)["error"] is None
     assert seen[1:] == [PIECE, 2 * PIECE, 3 * PIECE], seen
 
@@ -701,17 +690,16 @@ def test_going_on_from_a_partial_whose_check_found_nothing_new_saves_nothing(
 ):
     # The partial ends inside a piece: each mirror tried checks that piece
     # again, but no more is verified, so the file is not written again.
-    import threading
-
     monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
     saved = _saved_verified_bytes(monkeypatch)
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     us.fail_status = 503
-    mirrors.origin.meta4_gate = threading.Event()  # the resume saves before the check
-    dl_id = restart_with_partial(mirrors, mirrors.body[: 4 * PIECE + PIECE // 2], verified_bytes=4 * PIECE)
+    dl_id, gate = restart_held_at_its_meta4(
+        mirrors, mirrors.body[: 4 * PIECE + PIECE // 2], verified_bytes=4 * PIECE
+    )
     resumed = len(saved)
-    mirrors.origin.meta4_gate.set()
+    gate.set()
     assert _finish(dl_id)["error"] is None
     assert nl.requests == [f"bytes={4 * PIECE + PIECE // 2}-"], nl.requests
     assert saved[resumed:] == [], f"saved again with nothing new verified: {saved[resumed:]}"
