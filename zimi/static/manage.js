@@ -7719,7 +7719,18 @@ async function _refreshDownloadsInner(useCache) {
           : '';
         // Mirror info describes the HTTP path — on a BT transfer it reads as
         // nonsense next to the peer count, so show one or the other.
-        var mirrorInfo = (dl.source !== 'bt' && dl.mirror_host) ? '<span class="dl-mirror" title="' + esc(dl.mirror_host) + '">' + esc(dl.mirror_host) + (dl.mirror_count > 1 ? ' (' + tH('n_mirrors', {n: dl.mirror_count}) + ')' : '') + '</span>' : '';
+        var mirrorInfo = '';
+        if (dl.source !== 'bt' && dl.mirror_host) {
+          var mirrorText = esc(dl.mirror_host) + (dl.mirror_count > 1 ? ' (' + tH('n_mirrors', {n: dl.mirror_count}) + ')' : '') +
+            (dl.mirror_locked ? ' · ' + tH('dl_mirror_locked') : '');
+          // An HTTP download with download mirrors to choose between: the
+          // chip opens Change mirror.
+          var canChange = !dl.queued && (dl.mirrors || []).length > 1;
+          mirrorInfo = canChange
+            ? '<button type="button" class="dl-mirror dl-mirror-btn" aria-haspopup="menu" title="' + escAttr(dl.mirror_host + ' · ' + t('dl_change_mirror_tip')) +
+                '" onclick="event.stopPropagation();_openChangeMirror(this,\'' + escAttr(dl.id) + '\')">' + mirrorText + '</button>'
+            : '<span class="dl-mirror" title="' + escAttr(dl.mirror_host) + '">' + mirrorText + '</span>';
+        }
         var pauseBtn = dl.queued ? '' :
           '<button class="dl-pause-btn" onclick="pauseDownload(\'' + escAttr(dl.id) + '\',' + (dl.paused ? 'false' : 'true') + ')">' +
             (dl.paused ? tH('resume') : tH('pause')) + '</button>';
@@ -7945,12 +7956,12 @@ function _setDownloadFilter(filter) {
 // Every download control is the same call: POST the download id, then re-read
 // the list. A failure is silent and skips the refresh — the row keeps showing
 // its last known state rather than flickering.
-async function _downloadAction(path, id) {
+async function _downloadAction(path, id, extra) {
   try {
     await manageFetch(path, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({id}),
+      body: JSON.stringify(Object.assign({id}, extra || {})),
     });
     refreshDownloads();
   } catch (e) {}
@@ -8005,6 +8016,39 @@ function resumeAllSeeds() {
 function startDownloadNow(id) { return _downloadAction('/manage/download-start-now', id); }
 
 function switchToDirect(id) { return _downloadAction('/manage/switch-direct', id); }
+
+// Change mirror: the shared context menu, opened from a running HTTP
+// download's mirror chip. "Fastest (test again)" probes again; each download
+// mirror shows its host, country and this download's probe speed; failed and
+// dropped ones are listed but cannot be picked. Lock keeps the download mirror
+// in use (a hand pick) even when it seems slow.
+function _openChangeMirror(btn, id) {
+  var dl = (_dlLastDls || []).find(function(d) { return d.id === id; });
+  if (!dl) return;
+  var rows = dl.mirrors || [];
+  var active = rows.find(function(r) { return r.state === 'active'; });
+  var h = '<div class="ctx-item" data-action="fastest">' + tH('dl_mirror_fastest') + '</div><div class="ctx-sep"></div>';
+  rows.forEach(function(r) {
+    var off = r.state === 'failed' || r.state === 'dropped';
+    var bits = [esc(r.host)];
+    if (r.country) bits.push(esc(String(r.country).toUpperCase()));
+    if (r.speed_bps) bits.push(tH('dl_mirror_measured', {speed: (r.speed_bps / 1e6).toFixed(1), when: _relTime(r.measured_at)}));
+    if (off) bits.push(tH(r.state === 'dropped' ? 'dl_mirror_dropped' : 'dl_mirror_failed'));
+    h += '<div class="ctx-item ctx-mirror' + (off ? ' disabled' : '') + '"' +
+      (off ? ' aria-disabled="true"' : ' data-action="pick"') + ' data-url="' + escAttr(r.url) + '">' +
+      (r.state === 'active' ? '✓ ' : '') + bits.join(' · ') + '</div>';
+  });
+  if (active) {
+    h += '<div class="ctx-sep"></div><div class="ctx-item" role="menuitemcheckbox" aria-checked="' + (dl.mirror_locked ? 'true' : 'false') +
+      '" data-action="lock">' + (dl.mirror_locked ? '✓ ' : '') + tH('dl_mirror_lock') + '</div>';
+  }
+  var r = btn.getBoundingClientRect();
+  window._openMenuAt(h, r.left, r.bottom + 2, function(action, item) {
+    if (action === 'fastest') _downloadAction('/manage/change-mirror', id, {mirror: 'fastest'});
+    else if (action === 'pick') _downloadAction('/manage/change-mirror', id, {mirror: item.dataset.url});
+    else if (action === 'lock') _downloadAction('/manage/change-mirror', id, {mirror: active.url, locked: !dl.mirror_locked});
+  });
+}
 
 async function triggerUpdate() {
   const updates = Object.values(_availableUpdates);

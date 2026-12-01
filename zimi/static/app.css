@@ -2591,6 +2591,9 @@
     font-size: 11px; color: var(--text2); flex: 1 1 120px; min-width: 0;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  /* The same chip as a button that opens Change mirror. */
+  .dl-mirror-btn { background: none; border: none; padding: 0; font-family: inherit; text-align: start; cursor: pointer; }
+  .dl-mirror-btn:hover, .dl-mirror-btn:focus-visible { color: var(--amber); text-decoration: underline; }
   /* BT card controls: always rendered (fixed height); dimmed + non-interactive
      when BT is off so a toggle never adds/removes rows and nothing jumps.
      A strict two-column grid (label | control) so every textbox lines up in a
@@ -3528,6 +3531,13 @@
   .ctx-item { padding: 8px 16px; font-size: 13px; color: var(--text); cursor: pointer; transition: background 0.1s; white-space: nowrap; position: relative; }
   .ctx-item.danger:hover { background: rgba(239,68,68,0.08); color: var(--error); }
   .ctx-sep { height: 1px; background: var(--border); margin: 4px 0; }
+  /* Listed for what it says, but not to be picked (a download mirror dropped
+     from this download). */
+  .ctx-item.disabled { color: var(--text2); cursor: default; opacity: 0.6; }
+  .ctx-item.disabled:hover { background: none; color: var(--text2); }
+  /* A download mirror's row in Change mirror runs long (host, country, speed,
+     why it is unavailable): it wraps rather than push the menu off a phone. */
+  .ctx-item.ctx-mirror { white-space: normal; overflow-wrap: anywhere; max-width: min(360px, calc(100vw - 48px)); }
   /* left/top/width/max-height are overwritten inline by posMenu, which places
      each submenu against the viewport; these are the pre-measurement defaults.
      Move-to can list many categories, so it always scrolls inside its cap. */
