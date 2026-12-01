@@ -9,6 +9,7 @@ Per mirror, a test can set:
   - `chunk_delay`: seconds slept between 16 KiB writes (a slow mirror),
   - `fail_status`: answer every request with this HTTP status,
   - `corrupt_piece`: index of one piece served with flipped bytes,
+  - `corrupt_at`: a byte offset served with flipped bytes (16 of them),
   - `fail_first`: answer this many requests with 503 first (a probe that
     fails on a mirror that then serves),
   - `drop_after`: cut each transfer off after this many bytes (a mirror that
@@ -88,6 +89,7 @@ class FakeMirror:
         self.chunk_delay = 0.0
         self.fail_status = None
         self.corrupt_piece = None
+        self.corrupt_at = None  # a byte offset served with 16 flipped bytes from there
         self.fail_first = 0
         self.drop_after = None
         self.stall_after = None
@@ -208,11 +210,10 @@ class FakeMirror:
         return f"https://{self.host}/zim/{self.filename}"
 
     def served_bytes(self):
-        if self.corrupt_piece is None:
-            return self.body
         data = bytearray(self.body)
-        i = self.corrupt_piece * PIECE
-        data[i : i + 16] = bytes(b ^ 0xFF for b in data[i : i + 16])
+        for i in (self.corrupt_piece * PIECE if self.corrupt_piece is not None else None, self.corrupt_at):
+            if i is not None:
+                data[i : i + 16] = bytes(b ^ 0xFF for b in data[i : i + 16])
         return bytes(data)
 
     def close(self):

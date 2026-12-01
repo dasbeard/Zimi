@@ -4086,9 +4086,11 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 bad_piece = check.feed(chunk) if check else None
                 if check:
                     if check.mixed_piece is None or check.verified > check.mixed_piece * check.length:
-                        # The bytes after the last whole piece are this one's;
-                        # not while a piece begun elsewhere is still unfinished.
-                        dl["_tail_from"] = url
+                        dl["_tail_from"] = url  # the bytes after the last whole piece are this one's
+                    else:
+                        # A piece begun elsewhere is still unfinished: no one
+                        # download mirror sent it, whoever sent the start.
+                        dl["_tail_from"] = None
                     dl["_verified_bytes"] = check.verified
                     if time.monotonic() >= next_save:
                         next_save = time.monotonic() + VERIFIED_SAVE_SECONDS

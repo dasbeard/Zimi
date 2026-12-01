@@ -723,3 +723,22 @@ def test_once_the_piece_begun_before_the_restart_passes_the_mirror_owns_what_it_
     assert _finished_bytes(mirrors) == mirrors.body
     assert us.requests == [f"bytes={cut}-", f"bytes={cut + PIECE}-"], us.requests
     assert _states(row)[us.host] == ("dropped", "bad_piece")
+
+
+def test_a_mirror_that_sent_the_start_of_a_piece_another_got_wrong_is_not_blamed_for_it(
+    download_mirrors,
+):
+    # us sends half of piece 3 and breaks off; nl sends the next quarter of
+    # it wrong and breaks off; in the retry round us sends the rest. Piece 3
+    # came from both: it is fetched again whole, and us is not dropped.
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.drop_after = PIECE + PIECE // 2
+    nl.corrupt_at = 3 * PIECE + PIECE // 2
+    nl.drop_after = PIECE // 4
+    mirrors.origin.fail_status = 503
+    row = _finish(restart_with_partial(mirrors, mirrors.body[: 2 * PIECE], verified_bytes=2 * PIECE))
+    assert nl.requests[0] == f"bytes={3 * PIECE + PIECE // 2}-", nl.requests
+    assert us.requests[:2] == [f"bytes={2 * PIECE}-", f"bytes={3 * PIECE + 3 * PIECE // 4}-"], us.requests
+    assert f"bytes={3 * PIECE}-" in us.requests, us.requests
+    assert _states(row)[us.host][0] != "dropped", _states(row)
