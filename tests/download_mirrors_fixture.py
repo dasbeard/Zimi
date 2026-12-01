@@ -21,6 +21,8 @@ Per mirror, a test can set:
   - `advertise_ranges` (on by default): send `Accept-Ranges: bytes`,
     whether or not the mirror honours Range,
   - `fail_delay`: seconds to wait before a `fail_status` answer,
+  - `redirect_to`: answer with a redirect to this URL (Kiwix's redirector
+    sending the download on to one of its download mirrors),
 and read `requests` (the Range header of every request it received),
 `abandoned` (how many replies the reader hung up on before their end) and
 `sent` (bytes written on the latest reply).
@@ -90,6 +92,7 @@ class FakeMirror:
         self.no_range = False  # ignore Range: always the whole file, as a 200
         self.advertise_ranges = True  # send Accept-Ranges: bytes, true or not
         self.fail_delay = 0.0  # seconds to wait before a fail_status answer
+        self.redirect_to = None  # answer with a 302 to this URL
         self.meta4 = None  # bytes served at <file>.meta4, set by the fixture
         self.requests = []
         self.abandoned = 0  # replies the reader hung up on before their end
@@ -108,6 +111,12 @@ class FakeMirror:
                     self.wfile.write(mirror.meta4)
                     return
                 mirror.requests.append(self.headers.get("Range"))
+                if mirror.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", mirror.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if mirror.fail_status:
                     time.sleep(mirror.fail_delay)
                     self.send_error(mirror.fail_status)
@@ -366,3 +375,4 @@ def manage_post(path, **data):
     finally:
         server.shutdown()
         server.server_close()
+

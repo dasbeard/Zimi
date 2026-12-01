@@ -8,6 +8,7 @@ maintain a single source of truth.
 import datetime
 import glob
 import gzip
+import hashlib
 import ipaddress
 import json
 import logging
@@ -3796,6 +3797,89 @@ def _socket_of(resp):
     return sock
 
 
+class _PieceCheck:
+    """Checks each piece of a file against the SHA-1 its .meta4 publishes, as
+    the piece's bytes are written. A piece is whole at its length, or at the
+    end of the file for the last, short one."""
+
+    def __init__(self, metalink, start, size):
+        self.length = metalink.piece_length
+        self.hashes = [h.lower() for h in metalink.piece_hashes]
+        self.size = size  # the file's length; 0 when unknown
+        self.pos = start  # where the next byte fed lands in the file
+        self.verified = start  # the file is proven good up to here
+        self.mixed = None  # a piece begun before this mirror sent the rest
+        self._sha = hashlib.sha1()
+
+    def feed(self, data):
+        """Hash `data`, the file's bytes from `pos` on. Returns where a piece
+        that fails its checksum starts, or None."""
+        view = memoryview(data)
+        while view:
+            end = (self.pos // self.length + 1) * self.length
+            if self.size:
+                end = min(end, self.size)
+            part = view[: end - self.pos]
+            self._sha.update(part)
+            self.pos += len(part)
+            view = view[len(part) :]
+            if self.pos == end:
+                index = (end - 1) // self.length
+                good = index >= len(self.hashes) or self._sha.hexdigest() == self.hashes[index]
+                self._sha = hashlib.sha1()
+                if not good:
+                    return index * self.length
+                self.verified = end
+        return None
+
+
+def _piece_checksums(dl):
+    """The download's .meta4 when it publishes piece checksums, else None."""
+    metalink = dl.get("_metalink")
+    if metalink and metalink.piece_length and metalink.piece_hashes:
+        return metalink
+    return None
+
+
+def _check_partial(dl, url, tmp_dest, metalink):
+    """Check what is on disk past the last piece already proven good, and
+    return the piece check to carry on from the end of it.
+
+    Those bytes came from another download mirror, or from before a restart.
+    A piece among them that fails its checksum is cut off, with no mirror to
+    blame; the last, unfinished piece is noted as begun elsewhere unless this
+    mirror sent it.
+    """
+    have = os.path.getsize(tmp_dest) if os.path.exists(tmp_dest) else 0
+    start = min(dl.get("_verified_bytes", 0), have)
+    size = metalink.size or dl.get("size_bytes") or 0
+    check = _PieceCheck(metalink, start, size)
+    if have > start:
+        # The row says it is checking, and how far: for a partial from before
+        # a restart, or from before piece checks, that can take a while.
+        dl["checking"] = True
+        dl["total_bytes"] = size or have
+        try:
+            with open(tmp_dest, "rb") as f:
+                f.seek(start)
+                while check.pos < have:
+                    _wait_while_paused(dl)
+                    if dl.get("cancelled"):
+                        break
+                    bad = check.feed(f.read(min(_SHA_CHUNK, have - check.pos)))
+                    dl["downloaded_bytes"] = check.pos
+                    if bad is not None:
+                        os.truncate(tmp_dest, bad)
+                        check = _PieceCheck(metalink, bad, size)
+                        break
+        finally:
+            dl["checking"] = False
+    dl["_verified_bytes"] = check.verified
+    if check.pos > check.verified and dl.get("_tail_from") != url:
+        check.mixed = check.verified // check.length
+    return check
+
+
 def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
     """Attempt to download from a single URL. Returns (success, error_msg).
 
@@ -3807,6 +3891,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
     partial; with nothing left, the file starts again.
     """
     dl["_mirror_url"] = url  # track current mirror for UI display
+    metalink = _piece_checksums(dl)
+    check = _check_partial(dl, url, tmp_dest, metalink) if metalink else None
     existing_size = 0
     if os.path.exists(tmp_dest):
         existing_size = os.path.getsize(tmp_dest)
@@ -3912,6 +3998,13 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
     def a_pause_may_have_cut_it():
         return after_pause and can_resume and not dl.get("cancelled")
 
+    if check and mode == "wb":
+        check = _PieceCheck(metalink, 0, total)  # the file starts again
+    elif check and total:
+        check.size = total
+    if check:
+        dl["_tail_from"] = url  # the bytes after the last whole piece are this one's
+    bad_piece = None  # where a piece that failed its checksum starts
     try:
         with open(tmp_dest, mode) as f:
             while not dl.get("cancelled"):
@@ -3934,6 +4027,13 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                     break
                 f.write(chunk)
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
+                bad_piece = check.feed(chunk) if check else None
+                if check:
+                    dl["_verified_bytes"] = check.verified
+                if bad_piece is not None:
+                    # Cut the bad piece off; another download mirror sends it.
+                    f.truncate(bad_piece)
+                    break
                 if after_pause:
                     since_pause += len(chunk)
                     if since_pause >= survived_bytes:
@@ -3950,6 +4050,16 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
             return _download_from_url(dl, url, tmp_dest, True, others_left)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     resp.close()
+    if bad_piece is not None and bad_piece // check.length == check.mixed:
+        # Part of the piece was there before this mirror sent the rest: no
+        # telling who sent it wrong. It is fetched again from here, whole.
+        return _download_from_url(dl, url, tmp_dest, asked_again, others_left)
+    if bad_piece is not None:
+        # Dropped for the rest of this download: it sent bad data once. The
+        # direct URL is Kiwix's redirector; the listed download mirror it
+        # landed on sent the piece, so that one goes too.
+        dl.setdefault("_mirror_dropped", set()).update({url, resp.geturl()})
+        return False, f"Bad piece at byte {bad_piece} from {urlparse(url).hostname}"
     if dl.get("cancelled"):
         return True, "Cancelled"
     # Verify size
@@ -4309,10 +4419,12 @@ def _download_thread(dl):
             if not queue and not tried_again and dl.get("_metalink"):
                 # Everything has been tried once, the direct URL included:
                 # the download mirrors that failed get one more go, in turn,
-                # since a mirror's error is often a passing one.
+                # since a mirror's error is often a passing one. One that
+                # sent a bad piece is never asked again this download.
                 tried_again = True
                 # By now every download mirror has been tried, and failed.
-                queue = list(dl["mirrors"])
+                dropped = dl.get("_mirror_dropped", ())
+                queue = [u for u in dl["mirrors"] if u not in dropped]
                 _wait_unless_cancelled(dl, MIRROR_RETRY_WAIT_SECONDS)
                 _wait_while_paused(dl)
         if not success:
@@ -4321,11 +4433,17 @@ def _download_thread(dl):
                 dl["error"] = "Cancelled"
                 return
             dl["done"] = True
-            # A .meta4 download tries again; the count says so. Others (a
-            # peer pull, a checksum-named release file) keep their error.
-            again = f" after {tries} tries" if dl.get("_metalink") else ""
-            dl["error"] = f"All {len(mirrors)} mirror(s) failed{again}. Last: {last_error}"
-            _record_download_activity(dl, "failed", str(last_error or ""))
+            if dl.get("_metalink"):
+                # A .meta4 download tries again; the count says so. What the
+                # last download mirror said goes only to the log.
+                log.warning("Every download mirror failed for %s. Last: %s", dl["filename"], last_error)
+                dl["error"] = f"All {len(mirrors)} mirror(s) failed after {tries} tries"
+                detail = dl["error"]
+            else:
+                # Others (a peer pull, a checksum-named release file) keep their error.
+                dl["error"] = f"All {len(mirrors)} mirror(s) failed. Last: {last_error}"
+                detail = str(last_error or "")
+            _record_download_activity(dl, "failed", detail)
             _srv._append_history(
                 {
                     "event": "download_failed",
@@ -4868,6 +4986,7 @@ def _mirror_rows(dl):
     download mirror, its country, and whether it is the one in use."""
     current = dl.get("_mirror_url")
     failed = dl.get("_mirror_failed", ())
+    dropped = dl.get("_mirror_dropped", ())
     metalink = dl.get("_metalink")
     country = {m.url: m.country for m in metalink.mirrors} if metalink else {}
     return [
@@ -4875,12 +4994,14 @@ def _mirror_rows(dl):
             "url": url,
             "host": urlparse(url).netloc,
             "country": country.get(url, ""),
-            "state": "active"
+            "state": "dropped"
+            if url in dropped
+            else "active"
             if url == current
             else "failed" if url in failed else "ready",
             "speed_bps": None,
             "measured_at": None,
-            "reason": None,
+            "reason": "bad_piece" if url in dropped else None,
         }
         for url in dl.get("mirrors", [])
     ]
