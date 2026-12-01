@@ -517,7 +517,26 @@ def _pause_between_reads(mirror, dl_id):
     _HOLDING.discard(dl_id)
     manage_post("/manage/pause", id=dl_id)
     mirror.stall_after = stop + READ
-    assert wait_for(lambda: dl_id in _HOLDING), "the read loop never came to the pause"
+    assert wait_for(
+        lambda: dl_id in _HOLDING and download_status(dl_id)["downloaded_bytes"] == stop + READ
+    ), "the read loop did not take the one read and come to the pause"
+
+
+def _drop_while_paused(mirror, dl_id, dropped, monkeypatch):
+    """The paused connection is lost, then Resume: `closed`, the mirror drops
+    it; `silent`, it stays open but sends nothing, so the read after Resume
+    times out. Either way the mirror is asked again and then sends freely."""
+    if dropped == "closed":
+        mirror.hang_up = True
+        assert wait_for(lambda: not mirror.hang_up, timeout=5)
+        mirror.stall_after = None
+        manage_post("/manage/resume", id=dl_id)
+    else:
+        monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
+        asked = len(mirror.requests)
+        manage_post("/manage/resume", id=dl_id)
+        assert wait_for(lambda: len(mirror.requests) == asked + 1, timeout=6)
+        mirror.stall_after = None
 
 
 def _pause_and_read_on(mirror, dl_id, chunks):
@@ -842,16 +861,7 @@ def test_asked_again_after_a_pause_a_mirror_that_sends_the_whole_file_does_not_c
     dl_id = _start(mirrors)
     _pause_between_reads(us, dl_id)
     have = download_status(dl_id)["downloaded_bytes"]
-    if dropped == "closed":
-        us.hang_up = True  # it drops the paused connection
-        assert wait_for(lambda: not us.hang_up, timeout=5)
-        us.stall_after = None
-        manage_post("/manage/resume", id=dl_id)
-    else:  # it stays silent: the read after Resume times out
-        monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
-        manage_post("/manage/resume", id=dl_id)
-        assert wait_for(lambda: len(us.requests) == 2, timeout=6)
-        us.stall_after = None
+    _drop_while_paused(us, dl_id, dropped, monkeypatch)
     _finish(dl_id)
     assert us.requests == [None, f"bytes={have}-"], us.requests
     assert nl.requests == [f"bytes={have}-"], "the partial was thrown away"
@@ -897,15 +907,7 @@ def test_a_download_with_one_source_that_sends_the_whole_file_after_a_pause_stil
     dl_id, err = lib._start_download(only.url, size_bytes=len(mirrors.body))
     assert err is None, err
     _pause_between_reads(only, dl_id)
-    if dropped == "closed":
-        only.hang_up = True
-        assert wait_for(lambda: not only.hang_up, timeout=5)
-        only.stall_after = None
-        manage_post("/manage/resume", id=dl_id)
-    else:
-        monkeypatch.setattr(lib, "PAUSED_READ_TIMEOUT_SECONDS", 1.0)
-        manage_post("/manage/resume", id=dl_id)
-        assert wait_for(lambda: len(only.requests) == 2, timeout=6)
-        only.stall_after = None
+    _drop_while_paused(only, dl_id, dropped, monkeypatch)
     _finish(dl_id)
     _assert_file_whole(mirrors)
+
