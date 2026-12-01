@@ -911,3 +911,73 @@ def test_a_download_with_one_source_that_sends_the_whole_file_after_a_pause_stil
     _finish(dl_id)
     _assert_file_whole(mirrors)
 
+
+@pytest.mark.parametrize("dropped", ["closed", "silent"])
+def test_the_last_download_mirror_of_the_retry_round_that_sends_the_whole_file_after_a_pause_still_finishes(
+    download_mirrors, monkeypatch, dropped
+):
+    # Every source has failed once, so the retry round is the download's last
+    # chance: with nothing after this download mirror, starting the file again
+    # is the way to finish it.
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "MIRROR_RETRY_WAIT_SECONDS", 0.0)
+    mirrors = download_mirrors(countries=("us",))
+    (us,) = mirrors.mirrors
+    us.fail_first = 1  # fails in the first round, serves in the retry round
+    mirrors.origin.fail_status = 503  # the direct URL fails too
+    us.no_range = True  # advertise_ranges stays on
+    us.chunk_delay = 0.05
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: len(us.requests) == 2), us.requests
+    _pause_between_reads(us, dl_id)
+    _drop_while_paused(us, dl_id, dropped, monkeypatch)
+    _finish(dl_id)
+    _assert_file_whole(mirrors)
+
+
+def test_the_direct_url_that_sends_the_whole_file_after_a_pause_leaves_the_partial_to_the_retry_round(
+    download_mirrors, monkeypatch
+):
+    # The direct URL is the last source of the first round, but a .meta4
+    # download still has its retry round to go on from the partial.
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "MIRROR_RETRY_WAIT_SECONDS", 0.0)
+    mirrors = download_mirrors(countries=("us",))
+    (us,) = mirrors.mirrors
+    direct = mirrors.origin
+    us.fail_first = 1  # fails in the first round, serves in the retry round
+    direct.no_range = True  # advertise_ranges stays on
+    direct.chunk_delay = 0.05
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: len(direct.requests) == 1), direct.requests
+    _pause_between_reads(direct, dl_id)
+    have = download_status(dl_id)["downloaded_bytes"]
+    _drop_while_paused(direct, dl_id, "closed", monkeypatch)
+    _finish(dl_id)
+    assert direct.requests == [None, f"bytes={have}-"], direct.requests
+    assert us.requests == [None, f"bytes={have}-"], "the partial was thrown away"
+    _assert_file_whole(mirrors)
+
+
+def test_in_the_retry_round_the_next_download_mirror_goes_on_from_the_partial(
+    download_mirrors, monkeypatch
+):
+    # In the retry round a download mirror that sends the whole file after a
+    # pause still has another after it, which goes on from the partial.
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe
+    monkeypatch.setattr(lib, "MIRROR_RETRY_WAIT_SECONDS", 0.0)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.fail_first = nl.fail_first = 1  # both fail in the first round
+    mirrors.origin.fail_status = 503  # the direct URL fails too
+    us.no_range = True  # advertise_ranges stays on
+    us.chunk_delay = 0.05
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: len(us.requests) == 2), "the retry round did not start with us"
+    _pause_between_reads(us, dl_id)
+    have = download_status(dl_id)["downloaded_bytes"]
+    _drop_while_paused(us, dl_id, "closed", monkeypatch)
+    _finish(dl_id)
+    assert us.requests == [None, None, f"bytes={have}-"], us.requests
+    assert nl.requests == [None, f"bytes={have}-"], "the partial was thrown away"
+    _assert_file_whole(mirrors)

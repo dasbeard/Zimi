@@ -3796,14 +3796,15 @@ def _socket_of(resp):
     return sock
 
 
-def _download_from_url(dl, url, tmp_dest, asked_again=False):
+def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
     """Attempt to download from a single URL. Returns (success, error_msg).
 
     Downloads to a .zim.tmp file first. Supports resuming via HTTP Range header.
     On transient failure, keeps the .tmp file for resume on the next mirror.
     `asked_again`: this asks for the rest after a pause may have cut the
-    connection, so on a .meta4 download the whole file back fails, and the
-    next download mirror goes on from the partial.
+    connection. `others_left`: another source is still to be tried. With
+    both, the whole file back fails, and the next source goes on from the
+    partial; with nothing left, the file starts again.
     """
     dl["_mirror_url"] = url  # track current mirror for UI display
     existing_size = 0
@@ -3883,9 +3884,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
         dl["downloaded_bytes"] = existing_size
         mode = "ab"
     else:
-        # Only a .meta4 download has another download mirror to go on from
-        # the partial; with one source, starting again is the way to finish.
-        if asked_again and existing_size > 0 and dl.get("_metalink"):
+        # With another source left to go on from the partial, keep it; with
+        # none, starting again is the way to finish.
+        if asked_again and existing_size > 0 and others_left:
             resp.close()
             return False, f"{urlparse(url).hostname} sent the whole file, not the rest"
         total = int(resp.headers.get("Content-Length", 0))
@@ -3946,7 +3947,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         resp.close()
         if a_pause_may_have_cut_it():
-            return _download_from_url(dl, url, tmp_dest, asked_again=True)  # resumes from the partial
+            return _download_from_url(dl, url, tmp_dest, True, others_left)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     resp.close()
     if dl.get("cancelled"):
@@ -3955,7 +3956,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False):
     if total > 0:
         actual = os.path.getsize(tmp_dest)
         if actual < total and a_pause_may_have_cut_it():
-            return _download_from_url(dl, url, tmp_dest, asked_again=True)  # resumes from the partial
+            return _download_from_url(dl, url, tmp_dest, True, others_left)  # resumes from the partial
         if actual != total:
             return (
                 False,
@@ -4288,7 +4289,9 @@ def _download_thread(dl):
                 dl["error"] = "Cancelled"
                 return
             tries += 1
-            ok, err = _download_from_url(dl, mirror_url, tmp_dest)
+            # The retry round below comes only after a first round of a .meta4 download.
+            others_left = bool(queue) or (not tried_again and bool(dl.get("_metalink")))
+            ok, err = _download_from_url(dl, mirror_url, tmp_dest, others_left=others_left)
             if ok:
                 if err == "Cancelled":
                     dl["done"] = True
