@@ -19,6 +19,7 @@ import zimi.mirrorrank as mirrorrank  # noqa: E402
 from download_mirrors_fixture import (  # noqa: E402,F401
     CHUNK,
     PIECE,
+    active_hosts,
     download_mirrors,
     download_status,
     manage_post,
@@ -73,16 +74,12 @@ def _assert_file_whole(mirrors):
         assert f.read() == mirrors.body
 
 
-def _active_host(row):
-    return [r["host"] for r in row["mirrors"] if r["state"] == "active"]
-
-
 def test_the_download_starts_on_the_fastest_download_mirror(download_mirrors):
     mirrors = download_mirrors(countries=("us", "nl", "fr"))
     slow_us, slow_nl, fast_fr = mirrors.mirrors
     slow_us.chunk_delay = slow_nl.chunk_delay = SLOW
     row = _finish(_start(mirrors))
-    assert _active_host(row) == [fast_fr.host]
+    assert active_hosts(row) == [fast_fr.host]
 
 
 def test_a_mirror_that_hangs_does_not_hold_the_start_and_is_ranked_last(
@@ -107,7 +104,7 @@ def test_when_every_probe_fails_the_download_goes_in_kiwix_order(download_mirror
         m.fail_first = 1  # the probe is refused; the download is served
     nl.chunk_delay = fr.chunk_delay = SLOW
     row = _finish(_start(mirrors))
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
     assert [r["host"] for r in row["mirrors"]] == [us.host, nl.host, fr.host]
 
 
@@ -207,7 +204,7 @@ def test_a_bittorrent_attempt_that_falls_back_to_http_is_ranked_too(
     slow_us.chunk_delay = slow_nl.chunk_delay = SLOW
     row = _finish(_start(mirrors))
     assert attempts, "the BitTorrent attempt never ran"
-    assert _active_host(row) == [fast_fr.host]
+    assert active_hosts(row) == [fast_fr.host]
 
 
 def test_the_status_says_probing_while_the_probe_runs(download_mirrors, monkeypatch):
@@ -309,7 +306,7 @@ def test_a_meta4_without_pieces_is_probed_with_the_default_probe_size(
     slow_us.chunk_delay = slow_nl.chunk_delay = SLOW
     row = _finish(_start(mirrors))
     assert all("bytes=0-32767" in m.requests for m in mirrors.mirrors)
-    assert _active_host(row) == [fast_fr.host]
+    assert active_hosts(row) == [fast_fr.host]
 
 
 def test_pausing_during_the_probe_ends_it_and_resume_probes_again(
@@ -338,7 +335,7 @@ def test_pausing_during_the_probe_ends_it_and_resume_probes_again(
     assert manage_post("/manage/resume", id=dl_id)["status"] == "resumed"
     row = _finish(dl_id)
     assert [m.requests.count(_PROBE) for m in mirrors.mirrors] == [2, 2]
-    assert _active_host(row) == [nl.host]
+    assert active_hosts(row) == [nl.host]
 
 
 def test_a_probe_already_stopped_sends_nothing(download_mirrors):
@@ -372,7 +369,7 @@ def test_a_mirror_that_dropped_a_paused_download_carries_on_after_resume(
     row = _finish(dl_id)
     assert nl.requests == [], "the paused download left a mirror that was fine"
     assert len(us.requests) == 2 and us.requests[1].startswith("bytes="), us.requests
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
     _assert_file_whole(mirrors)
 
 
@@ -386,7 +383,7 @@ def test_a_failed_mirror_is_tried_again_after_the_rest(download_mirrors, monkeyp
     row = _finish(_start(mirrors))
     us, nl = mirrors.mirrors
     assert len(us.requests) == 2, "us was not tried again after the rest"
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
 
 
 def test_a_download_without_a_meta4_is_not_tried_again(download_mirrors):
@@ -575,7 +572,7 @@ def test_a_long_pause_on_a_connection_still_open_reads_on(download_mirrors, monk
     _pause_mid_file(mirrors, dl_id, 6.0)
     row = _finish(dl_id)
     assert len(us.requests) == 1, "asked again though the connection was fine"
-    assert nl.requests == [] and _active_host(row) == [us.host]
+    assert nl.requests == [] and active_hosts(row) == [us.host]
 
 
 @pytest.mark.parametrize("abruptly", [False, True])
@@ -681,7 +678,7 @@ def test_a_connection_that_went_silent_during_a_pause_is_asked_again_soon_after_
     us.stall_after = None
     us.chunk_delay = 0
     row = _finish(dl_id)
-    assert nl.requests == [] and _active_host(row) == [us.host]
+    assert nl.requests == [] and active_hosts(row) == [us.host]
     _assert_file_whole(mirrors)
 
 
@@ -722,7 +719,7 @@ def test_a_slow_mirror_that_lived_through_a_pause_gets_the_usual_patience(
     us.chunk_delay = 1.0  # slower than the after-pause patience, still sending
     row = _finish(dl_id)
     assert len(us.requests) == 1 and nl.requests == [], (us.requests, nl.requests)
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
 
 
 def test_each_pause_starts_the_count_again(download_mirrors, monkeypatch):
@@ -842,7 +839,7 @@ def test_a_mirror_that_cannot_resume_keeps_the_usual_patience_after_a_pause(
     us.chunk_delay = 0
     row = _finish(dl_id)
     assert len(us.requests) == 1 and nl.requests == [], (us.requests, nl.requests)
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
     _assert_file_whole(mirrors)
 
 
@@ -889,7 +886,7 @@ def test_bytes_already_buffered_at_resume_do_not_prove_the_connection_alive(
     us.stall_after = None
     us.chunk_delay = 0
     row = _finish(dl_id)
-    assert nl.requests == [] and _active_host(row) == [us.host]
+    assert nl.requests == [] and active_hosts(row) == [us.host]
     _assert_file_whole(mirrors)
 
 

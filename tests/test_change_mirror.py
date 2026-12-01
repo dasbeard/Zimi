@@ -22,6 +22,7 @@ import zimi.library as lib  # noqa: E402
 import zimi.mirrorrank as mirrorrank  # noqa: E402
 from download_mirrors_fixture import (  # noqa: E402,F401
     PIECE,
+    active_hosts,
     download_mirrors,
     download_status,
     manage_post,
@@ -57,14 +58,10 @@ def _finished_bytes(mirrors):
         return f.read()
 
 
-def _active_host(row):
-    return [r["host"] for r in row["mirrors"] if r["state"] == "active"]
-
-
 def _running_on(dl_id, mirror, past=2 * PIECE):
     """Wait until `mirror` has sent the download more than `past` bytes."""
     assert wait_for(
-        lambda: _active_host(download_status(dl_id)) == [mirror.host]
+        lambda: active_hosts(download_status(dl_id)) == [mirror.host]
         and download_status(dl_id)["downloaded_bytes"] > past
     ), f"never ran on {mirror.host}"
 
@@ -87,7 +84,7 @@ def test_choosing_another_mirror_moves_the_download_on_from_its_verified_bytes(
     assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
-    assert _active_host(row) == [nl.host]
+    assert active_hosts(row) == [nl.host]
     # One request to nl, carrying on from a whole piece already checked.
     assert len(nl.requests) == 1, nl.requests
     start = _range_start(nl.requests[0])
@@ -109,7 +106,7 @@ def test_fastest_tests_the_mirrors_again_and_moves_to_the_fastest(download_mirro
     assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
-    assert _active_host(row) == [fr.host]
+    assert active_hosts(row) == [fr.host]
     # Probed again, then asked for the rest from a whole piece already checked.
     assert fr.requests[:2] == [_PROBE, _PROBE], fr.requests
     assert len(fr.requests) == 3, fr.requests
@@ -129,7 +126,7 @@ def test_fastest_tests_the_mirrors_again_however_little_is_left_to_fetch(downloa
     assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
-    assert _active_host(row) == [fr.host]
+    assert active_hosts(row) == [fr.host]
     assert fr.requests[0] == _PROBE, fr.requests
 
 
@@ -163,7 +160,7 @@ def test_a_change_while_paused_is_shown_at_once_and_moves_on_resume(download_mir
     _running_on(dl_id, us)
     manage_post("/manage/pause", id=dl_id)
     assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
-    assert _active_host(download_status(dl_id)) == [nl.host]
+    assert active_hosts(download_status(dl_id)) == [nl.host]
     assert download_status(dl_id)["mirror_host"] == nl.host.split(":")[0]
     time.sleep(0.5)
     assert nl.requests == [], "fetched while paused"
@@ -220,7 +217,7 @@ def test_the_route_moves_a_running_download(download_mirrors):
     dl_id = _start(mirrors)
     _running_on(dl_id, us)
     assert _post_route({"id": dl_id, "mirror": nl.url}) == (200, {"status": "moving", "id": dl_id})
-    assert _active_host(_finish(dl_id)) == [nl.host]
+    assert active_hosts(_finish(dl_id)) == [nl.host]
     assert _finished_bytes(mirrors) == mirrors.body
 
 
@@ -352,7 +349,7 @@ def test_a_hand_pick_with_lock_is_locked_and_saved_for_a_restart(download_mirror
     assert (saved["mirror"], saved["mirror_locked"]) == (nl.url, True)
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
-    assert _active_host(row) == [nl.host] and row["mirror_locked"] is True
+    assert active_hosts(row) == [nl.host] and row["mirror_locked"] is True
 
 
 def test_locking_the_mirror_in_use_keeps_it_without_a_move(download_mirrors):
@@ -421,7 +418,7 @@ def test_a_locked_mirror_that_errors_or_sends_a_bad_piece_is_still_left(download
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
     assert nl.requests and len(us.requests) >= 2 and fr.requests == [], (us.requests, nl.requests, fr.requests)
 
 
@@ -438,7 +435,7 @@ def test_after_a_restart_the_hand_picked_mirror_and_its_lock_are_kept(download_m
     assert _finished_bytes(mirrors) == mirrors.body
     assert nl.requests == [f"bytes={3 * PIECE}-"], nl.requests
     assert us.requests == [] and fr.requests == []
-    assert _active_host(row) == [nl.host] and row["mirror_locked"] is True
+    assert active_hosts(row) == [nl.host] and row["mirror_locked"] is True
 
 
 def test_after_a_restart_an_unreachable_hand_picked_mirror_falls_back_to_the_ranking(
@@ -454,7 +451,7 @@ def test_after_a_restart_an_unreachable_hand_picked_mirror_falls_back_to_the_ran
     assert _finished_bytes(mirrors) == mirrors.body
     assert nl.requests == [f"bytes={3 * PIECE}-"], nl.requests
     assert us.requests == [f"bytes={3 * PIECE}-"], us.requests  # first in Kiwix's order
-    assert _active_host(row) == [us.host] and row["mirror_locked"] is False
+    assert active_hosts(row) == [us.host] and row["mirror_locked"] is False
 
 
 # ── what the menu shows ──
@@ -505,7 +502,7 @@ def test_a_move_in_the_last_round_that_fails_goes_back_to_the_mirror_it_left(dow
     assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
 
 
 def test_fastest_with_every_listed_mirror_dropped_stays_where_it_is(download_mirrors, monkeypatch):
@@ -549,7 +546,7 @@ def test_lock_after_fastest_locks_the_fastest_and_moves_nothing_back(download_mi
     fr.chunk_delay = 0
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
-    assert _active_host(row) == [fr.host] and row["mirror_locked"] is True
+    assert active_hosts(row) == [fr.host] and row["mirror_locked"] is True
     assert [r for r in us.requests if r != _PROBE] == [None], us.requests
     assert _finished_bytes(mirrors) == mirrors.body
 
@@ -566,7 +563,7 @@ def test_lock_locks_the_download_mirror_a_move_is_going_to(download_mirrors):
     assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (nl.url, True)
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
-    assert _active_host(row) == [nl.host] and row["mirror_locked"] is True
+    assert active_hosts(row) == [nl.host] and row["mirror_locked"] is True
     assert us.requests == [None] and len(nl.requests) == 1, (us.requests, nl.requests)
 
 
@@ -580,7 +577,7 @@ def test_picking_the_download_mirror_in_use_again_calls_off_a_move(download_mirr
     assert lib._change_mirror(dl_id, us.url) == ("moving", 200)
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
-    assert _active_host(row) == [us.host]
+    assert active_hosts(row) == [us.host]
     assert us.requests == [None] and nl.requests == [], (us.requests, nl.requests)
 
 
@@ -613,7 +610,7 @@ def test_a_failed_move_goes_on_with_the_download_mirror_it_left_not_the_direct_u
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
     assert mirrors.origin.requests == [], "went to the direct URL"
-    assert _active_host(row) == [nl.host], row["mirrors"]
+    assert active_hosts(row) == [nl.host], row["mirrors"]
 
 
 @pytest.mark.parametrize("no_length", [False, True])

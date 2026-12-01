@@ -1611,6 +1611,17 @@ def _switch_to_direct(dl_id):
     return "switching", 200
 
 
+def _clear_hand_pick(dl):
+    """The hand pick is over, and the lock with it: the lock ends with the pick."""
+    dl["_hand_picked"] = None
+    dl["mirror_locked"] = False
+
+
+def _first(url, urls):
+    """`urls` with `url` moved to the front, the rest in their order."""
+    return [url] + [u for u in urls if u != url]
+
+
 def _lock_where_going(dl, locked):
     """Lock on, or off, for the download mirror in use, or the one a move
     asked for is going to (after Fastest, whichever its probe finds)."""
@@ -1680,8 +1691,7 @@ def _change_mirror(dl_id, mirror, locked=None):
                 dl["_move_to"] = mirror
                 _wake_read(dl)
             dl.pop("_lock_next", None)
-            dl["_hand_picked"] = None
-            dl["mirror_locked"] = False
+            _clear_hand_pick(dl)
         else:
             if mirror == dl.get("_connected_to"):
                 dl.pop("_move_to", None)  # picked again: a move asked for is off
@@ -1694,7 +1704,7 @@ def _change_mirror(dl_id, mirror, locked=None):
             dl["_mirror_url"] = mirror
             dl["_hand_picked"] = mirror
             if locked is not None:  # (left out: the lock stays as it is)
-                dl["mirror_locked"] = bool(locked)
+                dl["mirror_locked"] = locked
         _persist_pending_downloads()  # a restart keeps the pick and its lock
     return "moving", 200
 
@@ -4588,11 +4598,10 @@ def _download_thread(dl):
             hand_picked = dl.get("_hand_picked")
             if hand_picked in dl["mirrors"]:
                 # Picked by hand before a restart: tried first, the ranking after.
-                mirrors = [hand_picked] + [u for u in mirrors if u != hand_picked]
+                mirrors = _first(hand_picked, mirrors)
             elif hand_picked:
                 # No longer one of its download mirrors: nothing to keep or lock.
-                dl["_hand_picked"] = None
-                dl["mirror_locked"] = False
+                _clear_hand_pick(dl)
         success = False
         last_error = None
         queue = list(mirrors)
@@ -4617,7 +4626,7 @@ def _download_thread(dl):
                     _save_pending_downloads()
             if move_to:
                 # The chosen download mirror goes next; the rest keep their order.
-                queue = [move_to] + [u for u in queue if u != move_to]
+                queue = _first(move_to, queue)
             mirror_url = queue.pop(0)
             if dl.get("cancelled"):
                 dl["done"] = True
@@ -4646,8 +4655,7 @@ def _download_thread(dl):
                 # Even a locked download mirror is left on an error or a bad
                 # piece; the hand pick, and its lock, end there, and a
                 # restart must not bring them back.
-                dl["_hand_picked"] = None
-                dl["mirror_locked"] = False
+                _clear_hand_pick(dl)
                 _save_pending_downloads()
             # Still a download mirror (a later move may try it again), but
             # at the back of the list and marked as having failed.

@@ -20,6 +20,7 @@ import zimi.library as lib  # noqa: E402
 import zimi.mirrorrank as mirrorrank  # noqa: E402
 from download_mirrors_fixture import (  # noqa: E402,F401
     PIECE,
+    active_hosts,
     download_mirrors,
     download_status,
     manage_post,
@@ -52,7 +53,7 @@ def served(download_mirrors, monkeypatch):
 
 
 def _active(dl_id):
-    return [r["host"] for r in download_status(dl_id)["mirrors"] if r["state"] == "active"]
+    return active_hosts(download_status(dl_id))
 
 
 def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):

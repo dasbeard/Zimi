@@ -387,6 +387,11 @@ def manage_post(path, **data):
         server.server_close()
 
 
+def active_hosts(row):
+    """The hosts a downloads status row shows as the download mirror in use."""
+    return [r["host"] for r in row["mirrors"] if r["state"] == "active"]
+
+
 def restart_held_at_its_meta4(mirrors, partial, **saved):
     """restart_with_partial, with the download held before it has read its
     .meta4 (so before its check of the partial, and after the restart has
