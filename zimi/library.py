@@ -1623,8 +1623,18 @@ def _clear_hand_pick(dl):
 
 
 def _where_it_is(dl):
-    """The download mirror the download is on (or shown on), or None."""
-    return dl.get("_connected_to") or dl.get("_mirror_url")
+    """The download mirror the download is on, shown on, or will start on (a
+    hand pick saved before a restart), or None."""
+    return dl.get("_connected_to") or dl.get("_mirror_url") or dl.get("_hand_picked")
+
+
+def _lock_on(dl, target, locked):
+    """Lock on, or off, for `target`, which counts as hand-picked from then on;
+    with no target, nothing to lock."""
+    if target:
+        _set_hand_pick(dl, target, locked)
+    else:
+        _clear_hand_pick(dl)
 
 
 def _next_move(dl):
@@ -1658,11 +1668,7 @@ def _next_move(dl):
             return winner
         # Lock ticked before the probe ended: on the winner, or with none,
         # where the download stays; never on nothing.
-        target = winner or _where_it_is(dl)
-        if target:
-            _set_hand_pick(dl, target, True)
-        else:
-            _clear_hand_pick(dl)
+        _lock_on(dl, winner or _where_it_is(dl), True)
         _persist_pending_downloads()
     return winner
 
@@ -1687,11 +1693,7 @@ def _lock_where_going(dl, locked):
         going = None
     else:
         dl.pop("_lock_next", None)
-    target = going or _where_it_is(dl)
-    if target:
-        _set_hand_pick(dl, target, locked)
-    else:
-        _clear_hand_pick(dl)  # nothing to lock
+    _lock_on(dl, going or _where_it_is(dl), locked)
 
 
 def _wake_read(dl):
@@ -1750,16 +1752,19 @@ def _change_mirror(dl_id, mirror, locked=None):
                 _wake_read(dl)
             elif dl.get("_fastest_probe"):
                 dl["_move_to"] = mirror  # its winner, after a pick meanwhile
+            else:
+                # The probe a download starts with is that test: its ranking
+                # decides, and a pick meanwhile is off.
+                dl.pop("_move_to", None)
             dl.pop("_lock_next", None)
             _clear_hand_pick(dl)
         else:
-            if mirror == dl.get("_connected_to") and not dl.get("_woken"):
+            same = mirror == dl.get("_connected_to")
+            if same and not dl.get("_woken"):
                 dl.pop("_move_to", None)  # picked again: a move asked for is off
-            elif mirror == dl.get("_connected_to"):
-                # Its read was already woken for the move: it reconnects
-                # rather than count the cut as its failure.
-                dl["_move_to"] = mirror
             else:
+                # (the one in use, once a move has woken its read, reconnects
+                # rather than count the cut as its failure)
                 dl["_move_to"] = mirror
                 _wake_read(dl)
             dl.pop("_lock_next", None)
