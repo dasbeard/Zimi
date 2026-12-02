@@ -1754,9 +1754,13 @@ def _change_mirror(dl_id, mirror, locked=None):
                 dl["_move_to"] = mirror  # its winner, after a pick meanwhile
             else:
                 # The probe a download starts with is that test: its ranking
-                # decides, and a pick meanwhile is off, shown no longer.
-                # (nothing has connected yet, so nothing else is shown)
+                # decides, and a pick meanwhile is off.
                 dl.pop("_move_to", None)
+            # A pick Fastest calls off is shown no longer: the download mirror
+            # the bytes come from is (none, before the first connection).
+            if dl.get("_connected_to"):
+                dl["_mirror_url"] = dl["_connected_to"]
+            else:
                 dl.pop("_mirror_url", None)
             dl.pop("_lock_next", None)
             _clear_hand_pick(dl)
@@ -5361,7 +5365,10 @@ def _get_downloads():
             total = dl.get("total_bytes", 0)
             downloaded = dl.get("downloaded_bytes", 0)
             pct = min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0
-            mirror_host = urlparse(dl.get("_mirror_url", dl["url"])).hostname or ""
+            # The download mirror in use, as the rows say (a restored hand pick
+            # before the first connection); else the direct URL.
+            shown = dl.get("_mirror_url") or dl.get("_hand_picked") or dl["url"]
+            mirror_host = urlparse(shown).hostname or ""
             mirror_count = len(dl.get("mirrors", []))
             results.append(
                 {

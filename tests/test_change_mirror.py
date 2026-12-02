@@ -1105,3 +1105,35 @@ def test_lock_after_a_pick_then_fastest_in_the_start_probe_locks_nothing(downloa
     row = _finish(dl_id)
     assert active_hosts(row) == [fr.host] and row["mirror_locked"] is False, row["mirrors"]
     assert [r for r in nl.requests if r != _PROBE] == [], nl.requests
+
+
+def test_the_chip_names_a_restored_hand_pick_before_the_download_connects(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 4 * PIECE], mirror=nl.url, mirror_locked=True)
+    dl = lib._active_downloads[dl_id]
+    # Every fake download mirror is on 127.0.0.1: name the direct URL apart, so
+    # the chip's host says which one it read. (Not fetched while paused here.)
+    direct = dl["url"]
+    dl["url"] = direct.replace("127.0.0.1", "direct.example.org")
+    try:
+        assert download_status(dl_id)["mirror_host"] == "127.0.0.1", download_status(dl_id)["mirror_host"]
+    finally:
+        dl["url"] = direct
+    manage_post("/manage/resume", id=dl_id)
+    _finish(dl_id)
+
+
+def test_fastest_shows_the_download_mirror_in_use_until_it_moves(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    us.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    _paused_on(dl_id, us)
+    assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
+    assert active_hosts(download_status(dl_id)) == [nl.host]  # a pick is shown at once
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    # Fastest has called the pick off: the one bytes come from is shown.
+    assert active_hosts(download_status(dl_id)) == [us.host], download_status(dl_id)["mirrors"]
+    manage_post("/manage/resume", id=dl_id)
+    _finish(dl_id)

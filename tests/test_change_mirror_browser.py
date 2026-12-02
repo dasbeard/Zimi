@@ -24,6 +24,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     download_mirrors,
     download_status,
     manage_post,
+    restart_paused_in_its_check,
     wait_for,
 )
 
@@ -172,8 +173,6 @@ def test_a_restored_hand_pick_can_be_unlocked_before_the_download_connects(serve
     # is in the menu while the download checks its partial, before any
     # download mirror has been asked for a byte.
     from playwright.sync_api import sync_playwright
-
-    from download_mirrors_fixture import restart_paused_in_its_check
 
     base, download_mirrors = served
     mirrors = download_mirrors(countries=("us", "nl", "fr"))
