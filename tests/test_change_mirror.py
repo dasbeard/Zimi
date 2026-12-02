@@ -331,6 +331,15 @@ def _pending_record(mirrors):
         return next(p for p in json.load(f)["pending"] if p["filename"] == mirrors.filename)
 
 
+def _saved_pick(mirrors):
+    """(mirror, mirror_locked) as saved for a restart, or None with no record."""
+    with open(lib._pending_downloads_path()) as f:
+        for p in json.load(f)["pending"]:
+            if p["filename"] == mirrors.filename:
+                return p.get("mirror"), p.get("mirror_locked")
+    return None
+
+
 def _paused_on(dl_id, mirror, past=2 * PIECE):
     _running_on(dl_id, mirror, past)
     manage_post("/manage/pause", id=dl_id)
@@ -863,3 +872,159 @@ def test_the_route_asked_for_nothing_says_so(download_mirrors):
         assert body == {"error": "Nothing to change"}, body
     manage_post("/manage/resume", id=dl_id)
     _finish(dl_id)
+
+
+# ── third review round ──
+
+
+def test_picking_another_download_mirror_while_fastest_probes_goes_there(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = 4 * SLOW
+    dl_id = _start(mirrors)
+    _running_on(dl_id, us)
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    _probing(dl_id)
+    assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
+    nl.chunk_delay = 0
+    row = _finish(dl_id)
+    assert active_hosts(row) == [nl.host], row["mirrors"]
+    assert [r for r in fr.requests if r != _PROBE] == [], fr.requests
+
+
+def test_fastest_again_after_a_pick_while_its_probe_runs_goes_to_the_fastest(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = 4 * SLOW
+    dl_id = _start(mirrors)
+    _running_on(dl_id, us)
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    _probing(dl_id)
+    assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    row = _finish(dl_id)
+    assert active_hosts(row) == [fr.host], row["mirrors"]
+    assert [r for r in nl.requests if r != _PROBE] == [], nl.requests
+    assert fr.requests.count(_PROBE) == 1, fr.requests  # the probe already running
+
+
+def test_picking_the_download_mirror_in_use_back_while_a_move_is_under_way_keeps_it(
+    download_mirrors, monkeypatch
+):
+    # A speed cap holds the read loop asleep between reads: the move to nl
+    # wakes (cuts) its connection, and the pick of us back lands before the
+    # loop sees either. us must reconnect, not be counted as failed.
+    from download_mirrors_fixture import fake_zim
+
+    # Larger than the socket buffers: the cut shows once they run dry.
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=64))
+    us, nl = mirrors.mirrors
+    monkeypatch.setattr(lib, "_download_rate_bps", lambda: 32 * 1024)  # 2 s per read
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= PIECE, timeout=10)
+    assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
+    assert lib._change_mirror(dl_id, us.url) == ("moving", 200)
+    monkeypatch.setattr(lib, "_download_rate_bps", lambda: 0)
+    row = _finish(dl_id, timeout=20)
+    assert _finished_bytes(mirrors) == mirrors.body
+    states = {r["host"]: r["state"] for r in row["mirrors"]}
+    assert states[us.host] == "active", states
+    assert nl.requests == [], nl.requests
+
+def test_lock_while_fastest_probes_is_kept_by_a_restart_before_the_probe_ends(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = 4 * SLOW
+    dl_id = _start(mirrors)
+    _running_on(dl_id, us)
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    _probing(dl_id)
+    assert _post_route({"id": dl_id, "locked": True})[0] == 200
+    # Until the probe picks, the lock is on where the download is: a restart
+    # now would go back there, locked, not lose the lock.
+    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (us.url, True)
+    us.chunk_delay = nl.chunk_delay = 0
+    _finish(dl_id)
+
+
+def test_after_a_restart_a_hand_pick_no_longer_listed_is_saved_as_over_at_once(
+    download_mirrors, monkeypatch
+):
+    from download_mirrors_fixture import restart_held_at_its_meta4
+
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
+    mirrors = download_mirrors(countries=("us", "nl"))
+    mirrors.mirrors[0].chunk_delay = 10 * SLOW  # still running while the test looks
+    gone = "https://gone.example.org/zim/" + mirrors.filename
+    dl_id, gate = restart_held_at_its_meta4(
+        mirrors, mirrors.body[: 3 * PIECE], verified_bytes=3 * PIECE, mirror=gone, mirror_locked=True
+    )
+    assert _saved_pick(mirrors) == (gone, True)
+    gate.set()
+    assert wait_for(lambda: _saved_pick(mirrors) == (None, False), timeout=5), _saved_pick(mirrors)
+    mirrors.mirrors[0].chunk_delay = 0
+    _finish(dl_id)
+
+
+def test_a_fastest_click_racing_the_next_move_is_never_taken_for_a_url(download_mirrors):
+    # The download thread asks for its next move as Fastest is clicked: the
+    # move it gets is a download mirror, or Fastest's winner, never the word.
+    import threading
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    _paused_on(dl_id, us)
+    dl = lib._active_downloads[dl_id]
+    clicked = threading.Event()
+
+    class Racing(dict):
+        def get(self, key, *a):
+            value = dict.get(self, key, *a)
+            if key == "_move_to" and not clicked.is_set():
+                clicked.set()
+                t = threading.Thread(target=lib._change_mirror, args=(dl_id, "fastest"))
+                t.start()
+                t.join(0.5)  # lands now unless the move is read under the lock
+            return value
+
+    racing = Racing(dl)
+    racing["_move_to"] = nl.url
+    racing["probing"] = False
+    lib._active_downloads[dl_id] = racing
+    try:
+        moved_to = lib._next_move(racing)
+    finally:
+        lib._active_downloads[dl_id] = dl
+    assert moved_to != "fastest", moved_to
+    manage_post("/manage/resume", id=dl_id)
+    _finish(dl_id)
+
+
+def test_picking_the_download_mirror_in_use_after_a_finished_move_moves_nothing(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    _running_on(dl_id, us)
+    assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)  # wakes us's read
+    assert wait_for(lambda: nl.requests and nl.sent > 0), "never moved to nl"
+    assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
+    nl.chunk_delay = 0
+    _finish(dl_id)
+    assert len(nl.requests) == 1, nl.requests
+
+
+def test_lock_and_a_broken_fastest_before_any_connection_lock_nothing(download_mirrors, monkeypatch):
+    from download_mirrors_fixture import restart_paused_in_its_check
+
+    _breaking_probe(monkeypatch)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 4 * PIECE])
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    assert _post_route({"id": dl_id, "locked": True})[0] == 200
+    manage_post("/manage/resume", id=dl_id)
+    row = _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert row["mirror_locked"] is False, "locked on no download mirror"

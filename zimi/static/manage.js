@@ -8037,7 +8037,7 @@ function _openChangeMirror(btn, id) {
     if (r.speed_bps) {
       var kb = r.speed_bps < 0.1 * 1024 * 1024;
       bits.push(tH(kb ? 'dl_mirror_measured_kb' : 'dl_mirror_measured', {
-        speed: kb ? fmtNum(Math.round(r.speed_bps / 1024)) : fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}),
+        speed: kb ? fmtNum(Math.max(1, Math.round(r.speed_bps / 1024))) : fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}),
         when: _relTime(r.measured_at)}));
     }
     if (off) bits.push(tH(r.state === 'dropped' ? 'dl_mirror_dropped' : 'dl_mirror_failed'));
