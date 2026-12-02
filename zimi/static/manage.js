@@ -8017,11 +8017,20 @@ function startDownloadNow(id) { return _downloadAction('/manage/download-start-n
 
 function switchToDirect(id) { return _downloadAction('/manage/switch-direct', id); }
 
+// How old a speed estimate is: "just now", "N min ago" or "N h ago" (an
+// estimate older than a day is not sent).
+function _mirrorAge(measuredAt) {
+  var s = Math.max(0, Date.now() / 1000 - measuredAt);
+  if (s < 60) return t('dl_mirror_age_now');
+  if (s < 3600) return t('dl_mirror_age_min', {n: fmtNum(Math.floor(s / 60))});
+  return t('dl_mirror_age_h', {n: fmtNum(Math.floor(s / 3600))});
+}
+
 // Change mirror: the shared context menu, opened from a running HTTP
 // download's mirror chip. "Fastest (test again)" probes again; each download
-// mirror shows its host, country and this download's probe speed; failed and
-// dropped ones are listed but cannot be picked. Lock keeps the download mirror
-// in use (a hand pick) even when it seems slow.
+// mirror shows its host, country and its speed estimate with its age, or
+// "not measured"; failed and dropped ones are listed but cannot be picked.
+// Lock keeps the download mirror in use (a hand pick) even when it seems slow.
 function _openChangeMirror(btn, id) {
   var dl = (_dlLastDls || []).find(function(d) { return d.id === id; });
   if (!dl) return;
@@ -8038,7 +8047,9 @@ function _openChangeMirror(btn, id) {
       var kb = r.speed_bps < 0.1 * 1024 * 1024;
       bits.push(tH(kb ? 'dl_mirror_measured_kb' : 'dl_mirror_measured', {
         speed: kb ? fmtNum(Math.max(1, Math.round(r.speed_bps / 1024))) : fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}),
-        when: _relTime(r.measured_at)}));
+        when: _mirrorAge(r.measured_at)}));
+    } else {
+      bits.push(tH('dl_mirror_not_measured'));
     }
     if (off) bits.push(tH(r.state === 'dropped' ? 'dl_mirror_dropped' : 'dl_mirror_failed'));
     h += '<div class="ctx-item ctx-mirror' + (off ? ' disabled' : '') + '"' +
