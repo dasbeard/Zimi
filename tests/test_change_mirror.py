@@ -326,11 +326,6 @@ def test_the_route_refuses_a_finished_download(download_mirrors):
 # ── Lock ──
 
 
-def _pending_record(mirrors):
-    with open(lib._pending_downloads_path()) as f:
-        return next(p for p in json.load(f)["pending"] if p["filename"] == mirrors.filename)
-
-
 def _saved_pick(mirrors):
     """(mirror, mirror_locked) as saved for a restart, or None with no record."""
     with open(lib._pending_downloads_path()) as f:
@@ -354,8 +349,7 @@ def test_a_hand_pick_with_lock_is_locked_and_saved_for_a_restart(download_mirror
     _paused_on(dl_id, us)
     assert _post_route({"id": dl_id, "mirror": nl.url, "locked": True})[0] == 200
     assert download_status(dl_id)["mirror_locked"] is True
-    saved = _pending_record(mirrors)
-    assert (saved["mirror"], saved["mirror_locked"]) == (nl.url, True)
+    assert _saved_pick(mirrors) == (nl.url, True)
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
     assert active_hosts(row) == [nl.host] and row["mirror_locked"] is True
@@ -368,7 +362,7 @@ def test_locking_the_mirror_in_use_keeps_it_without_a_move(download_mirrors):
     dl_id = _start(mirrors)
     _paused_on(dl_id, us)
     assert _post_route({"id": dl_id, "mirror": us.url, "locked": True})[0] == 200
-    assert _pending_record(mirrors)["mirror"] == us.url  # hand-picked from now on
+    assert _saved_pick(mirrors)[0] == us.url  # hand-picked from now on
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
     assert row["mirror_locked"] is True
@@ -386,15 +380,15 @@ def test_fastest_turns_lock_off_and_another_pick_keeps_it(download_mirrors):
     # Another pick without saying: still locked, on the new hand pick.
     assert _post_route({"id": dl_id, "mirror": nl.url})[0] == 200
     assert download_status(dl_id)["mirror_locked"] is True
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (nl.url, True)
+    assert _saved_pick(mirrors) == (nl.url, True)
     # Unticked: the hand pick stays, unlocked.
     assert _post_route({"id": dl_id, "mirror": nl.url, "locked": False})[0] == 200
     assert download_status(dl_id)["mirror_locked"] is False
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (nl.url, False)
+    assert _saved_pick(mirrors) == (nl.url, False)
     assert _post_route({"id": dl_id, "mirror": nl.url, "locked": True})[0] == 200
     assert _post_route({"id": dl_id, "mirror": "fastest", "locked": True})[0] == 200
     assert download_status(dl_id)["mirror_locked"] is False
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (None, False)
+    assert _saved_pick(mirrors) == (None, False)
     manage_post("/manage/resume", id=dl_id)
     _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
@@ -421,9 +415,9 @@ def test_a_locked_mirror_that_errors_or_sends_a_bad_piece_is_still_left(download
     assert download_status(dl_id)["mirror_locked"] is False
     # (saved by the pause, once the read loop has come to it)
     assert wait_for(
-        lambda: (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (None, False),
+        lambda: _saved_pick(mirrors) == (None, False),
         timeout=5,
-    ), _pending_record(mirrors)
+    ), _saved_pick(mirrors)
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
@@ -551,7 +545,7 @@ def test_lock_after_fastest_locks_the_fastest_and_moves_nothing_back(download_mi
     manage_post("/manage/resume", id=dl_id)
     _paused_on(dl_id, fr, past=0)
     # Saved as the hand pick it moved to, so a restart goes back to fr.
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (fr.url, True)
+    assert _saved_pick(mirrors) == (fr.url, True)
     fr.chunk_delay = 0
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
@@ -569,7 +563,7 @@ def test_lock_locks_the_download_mirror_a_move_is_going_to(download_mirrors):
     _paused_on(dl_id, us)
     assert lib._change_mirror(dl_id, nl.url) == ("moving", 200)
     assert _post_route({"id": dl_id, "locked": True})[0] == 200
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (nl.url, True)
+    assert _saved_pick(mirrors) == (nl.url, True)
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
     assert active_hosts(row) == [nl.host] and row["mirror_locked"] is True
@@ -771,9 +765,9 @@ def test_lock_while_fastest_probes_locks_where_the_download_goes(download_mirror
     assert _post_route({"id": dl_id, "locked": True})[0] == 200
     # Saved as soon as the probe picks fr, so a crash then still goes back to fr.
     assert wait_for(
-        lambda: (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (fr.url, True),
+        lambda: _saved_pick(mirrors) == (fr.url, True),
         timeout=10,
-    ), _pending_record(mirrors)
+    ), _saved_pick(mirrors)
     _paused_on(dl_id, fr, past=0)
     fr.chunk_delay = 0
     manage_post("/manage/resume", id=dl_id)
@@ -808,7 +802,7 @@ def test_unlocking_before_fastest_moves_leaves_it_unlocked(download_mirrors):
     assert _post_route({"id": dl_id, "locked": False})[0] == 200
     manage_post("/manage/resume", id=dl_id)
     _paused_on(dl_id, fr, past=0)
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (None, False)
+    assert _saved_pick(mirrors) == (None, False)
     fr.chunk_delay = 0
     manage_post("/manage/resume", id=dl_id)
     assert _finish(dl_id)["mirror_locked"] is False
@@ -853,7 +847,7 @@ def test_lock_with_fastest_whose_probe_breaks_locks_where_it_stays(download_mirr
     manage_post("/manage/resume", id=dl_id)
     assert wait_for(lambda: len(us.requests) == 2)
     _paused_on(dl_id, us, past=0)
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (us.url, True)
+    assert _saved_pick(mirrors) == (us.url, True)
     us.chunk_delay = 0
     manage_post("/manage/resume", id=dl_id)
     assert _finish(dl_id)["mirror_locked"] is True
@@ -942,7 +936,7 @@ def test_lock_while_fastest_probes_is_kept_by_a_restart_before_the_probe_ends(do
     assert _post_route({"id": dl_id, "locked": True})[0] == 200
     # Until the probe picks, the lock is on where the download is: a restart
     # now would go back there, locked, not lose the lock.
-    assert (_pending_record(mirrors)["mirror"], _pending_record(mirrors)["mirror_locked"]) == (us.url, True)
+    assert _saved_pick(mirrors) == (us.url, True)
     us.chunk_delay = nl.chunk_delay = 0
     _finish(dl_id)
 
