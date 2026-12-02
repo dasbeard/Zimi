@@ -5314,12 +5314,23 @@ def _start_import(url, size_bytes=None, actor=None):
     return dl_id, None
 
 
+def _shown_mirror(dl):
+    """The download mirror the status shows in use, or None. Before the first
+    connection after a restart, that is the hand pick it will start on, while
+    its .meta4 still lists it. The chip and the rows both read this, so they
+    name the same one."""
+    shown = dl.get("_mirror_url")
+    if shown:
+        return shown
+    picked = dl.get("_hand_picked")
+    return picked if picked in dl.get("mirrors", ()) else None
+
+
 def _mirror_rows(dl):
     """The download's mirrors as the downloads status reports them: each
-    download mirror, its country, whether it is the one in use, and the speed
-    this download's probe measured for it. Before the first connection after
-    a restart, the hand pick it will start on counts as the one in use."""
-    current = dl.get("_mirror_url") or dl.get("_hand_picked")
+    download mirror, its country, whether it is the one in use
+    (`_shown_mirror`), and the speed this download's probe measured for it."""
+    current = _shown_mirror(dl)
     failed = dl.get("_mirror_failed", ())
     dropped = dl.get("_mirror_dropped", ())
     metalink = dl.get("_metalink")
@@ -5365,9 +5376,8 @@ def _get_downloads():
             total = dl.get("total_bytes", 0)
             downloaded = dl.get("downloaded_bytes", 0)
             pct = min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0
-            # The download mirror in use, as the rows say (a restored hand pick
-            # before the first connection); else the direct URL.
-            shown = dl.get("_mirror_url") or dl.get("_hand_picked") or dl["url"]
+            # The download mirror in use, as the rows say; else the direct URL.
+            shown = _shown_mirror(dl) or dl["url"]
             mirror_host = urlparse(shown).hostname or ""
             mirror_count = len(dl.get("mirrors", []))
             results.append(

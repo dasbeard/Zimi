@@ -1112,16 +1112,33 @@ def test_the_chip_names_a_restored_hand_pick_before_the_download_connects(downlo
     us, nl = mirrors.mirrors
     dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 4 * PIECE], mirror=nl.url, mirror_locked=True)
     dl = lib._active_downloads[dl_id]
-    # Every fake download mirror is on 127.0.0.1: name the direct URL apart, so
-    # the chip's host says which one it read. (Not fetched while paused here.)
-    direct = dl["url"]
-    dl["url"] = direct.replace("127.0.0.1", "direct.example.org")
+    # Every fake download mirror is on 127.0.0.1: name the hand pick apart, so
+    # the chip's host says which one it read. (Nothing is fetched while it is
+    # paused here, and the names are put back before it resumes.)
+    named = nl.url.replace("127.0.0.1", "nl.example.org")
+    saved = list(dl["mirrors"]), dl["_hand_picked"]
+    dl["mirrors"] = [named if u == nl.url else u for u in dl["mirrors"]]
+    dl["_hand_picked"] = named
     try:
-        assert download_status(dl_id)["mirror_host"] == "127.0.0.1", download_status(dl_id)["mirror_host"]
+        row = download_status(dl_id)
+        assert row["mirror_host"] == "nl.example.org", row["mirror_host"]
+        assert active_hosts(row) == [nl.host.replace("127.0.0.1", "nl.example.org")], row["mirrors"]
     finally:
-        dl["url"] = direct
+        dl["mirrors"], dl["_hand_picked"] = saved
     manage_post("/manage/resume", id=dl_id)
     _finish(dl_id)
+
+
+def test_the_chip_does_not_name_a_restored_hand_pick_its_meta4_no_longer_lists(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl"))
+    gone = f"https://gone.example.org/zim/{mirrors.filename}"
+    dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 4 * PIECE], mirror=gone, mirror_locked=True)
+    row = download_status(dl_id)
+    assert active_hosts(row) == [], row["mirrors"]
+    assert row["mirror_host"] != "gone.example.org", "the chip names a download mirror no row lists"
+    manage_post("/manage/resume", id=dl_id)
+    row = _finish(dl_id)
+    assert row["mirror_host"] != "gone.example.org"
 
 
 def test_fastest_shows_the_download_mirror_in_use_until_it_moves(download_mirrors):
