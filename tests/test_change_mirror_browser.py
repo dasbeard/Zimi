@@ -165,3 +165,46 @@ def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):
     nl.chunk_delay = fr.chunk_delay = 0
     assert wait_for(lambda: download_status(dl_id)["done"], timeout=30)
     assert download_status(dl_id)["error"] is None
+
+
+def test_a_restored_hand_pick_can_be_unlocked_before_the_download_connects(served):
+    # After a restart the saved hand pick, locked, is shown in use and Lock
+    # is in the menu while the download checks its partial, before any
+    # download mirror has been asked for a byte.
+    from playwright.sync_api import sync_playwright
+
+    from download_mirrors_fixture import restart_paused_in_its_check
+
+    base, download_mirrors = served
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 4 * PIECE], mirror=nl.url, mirror_locked=True)
+
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        try:
+            pg = br.new_context(viewport=PHONE, service_workers="block").new_page()
+            sent = []
+            pg.on(
+                "request",
+                lambda r: sent.append(r.post_data_json) if r.url.endswith("/manage/change-mirror") else None,
+            )
+            pg.goto(base + "/?manage&lang=en")
+            pg.locator('.manage-tab[data-tab="downloads"]').click()
+            chip = pg.locator("#manage-downloads .dl-item button.dl-mirror").first
+            chip.wait_for(timeout=20000)
+            chip.click()
+            menu = pg.locator("#zim-ctx-menu")
+            menu.locator(".ctx-item").first.wait_for(timeout=5000)
+            assert menu.locator(f'.ctx-item[data-url="{nl.url}"]').inner_text().startswith("✓")
+            lock = menu.locator('[role="menuitemcheckbox"]')
+            assert lock.get_attribute("aria-checked") == "true"
+            lock.click()
+            assert wait_for(lambda: not download_status(dl_id)["mirror_locked"], timeout=5), "Lock stayed on"
+            assert sent[-1] == {"id": dl_id, "locked": False}, sent
+        finally:
+            br.close()
+    assert us.requests == [] and nl.requests == [] and fr.requests == [], "fetched before it connected"
+    manage_post("/manage/resume", id=dl_id)
+    assert wait_for(lambda: download_status(dl_id)["done"], timeout=30)
+    assert active_hosts(download_status(dl_id)) == [nl.host]

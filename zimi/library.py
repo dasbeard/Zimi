@@ -1628,7 +1628,7 @@ def _where_it_is(dl):
     return dl.get("_connected_to") or dl.get("_mirror_url") or dl.get("_hand_picked")
 
 
-def _lock_on(dl, target, locked):
+def _lock_where(dl, target, locked):
     """Lock on, or off, for `target`, which counts as hand-picked from then on;
     with no target, nothing to lock."""
     if target:
@@ -1668,7 +1668,7 @@ def _next_move(dl):
             return winner
         # Lock ticked before the probe ended: on the winner, or with none,
         # where the download stays; never on nothing.
-        _lock_on(dl, winner or _where_it_is(dl), True)
+        _lock_where(dl, winner or _where_it_is(dl), True)
         _persist_pending_downloads()
     return winner
 
@@ -1693,7 +1693,7 @@ def _lock_where_going(dl, locked):
         going = None
     else:
         dl.pop("_lock_next", None)
-    _lock_on(dl, going or _where_it_is(dl), locked)
+    _lock_where(dl, going or _where_it_is(dl), locked)
 
 
 def _wake_read(dl):
@@ -1754,13 +1754,15 @@ def _change_mirror(dl_id, mirror, locked=None):
                 dl["_move_to"] = mirror  # its winner, after a pick meanwhile
             else:
                 # The probe a download starts with is that test: its ranking
-                # decides, and a pick meanwhile is off.
+                # decides, and a pick meanwhile is off, shown no longer.
+                # (nothing has connected yet, so nothing else is shown)
                 dl.pop("_move_to", None)
+                dl.pop("_mirror_url", None)
             dl.pop("_lock_next", None)
             _clear_hand_pick(dl)
         else:
-            same = mirror == dl.get("_connected_to")
-            if same and not dl.get("_woken"):
+            in_use = mirror == dl.get("_connected_to")
+            if in_use and not dl.get("_woken"):
                 dl.pop("_move_to", None)  # picked again: a move asked for is off
             else:
                 # (the one in use, once a move has woken its read, reconnects
@@ -5311,8 +5313,9 @@ def _start_import(url, size_bytes=None, actor=None):
 def _mirror_rows(dl):
     """The download's mirrors as the downloads status reports them: each
     download mirror, its country, whether it is the one in use, and the speed
-    this download's probe measured for it."""
-    current = dl.get("_mirror_url")
+    this download's probe measured for it. Before the first connection after
+    a restart, the hand pick it will start on counts as the one in use."""
+    current = dl.get("_mirror_url") or dl.get("_hand_picked")
     failed = dl.get("_mirror_failed", ())
     dropped = dl.get("_mirror_dropped", ())
     metalink = dl.get("_metalink")
