@@ -1,36 +1,193 @@
 """Ranking a download's download mirrors by how fast they serve this machine.
 
-Before an HTTP download starts, a mirror probe times one piece-sized Range
-fetch from every download mirror at once, under a hard cap, and the download
-starts on the fastest. Kiwix's own order (by country) is the fallback.
+Zimi keeps a speed estimate per download mirror host, from mirror probes and
+from running downloads. Before an HTTP download starts, a mirror probe times
+one piece-sized Range fetch, at once and under a hard cap, from every
+download mirror with no fresh estimate, and the download starts on the
+fastest. Kiwix's own order (by country) is the fallback.
 """
 
+import atexit
+import json
+import logging
+import math
+import os
 import threading
 import time
 import urllib.request
+from urllib.parse import urlparse
+
+log = logging.getLogger("zimi")
 
 # Downloads with less than this left to fetch start at once in Kiwix's order:
 # probing them would cost more than it saves.
 PROBE_MIN_BYTES_LEFT = 300 * 1024 * 1024
 # The whole probe, every mirror at once, never holds a start longer than this.
 PROBE_CAP_SECONDS = 10.0
+# A new measurement moves a speed estimate this far toward itself.
+BLEND_WEIGHT = 0.5
+# An estimate older than this counts as unknown: its mirror is measured again.
+ESTIMATE_FRESH_SECONDS = 24 * 3600
 # What a probe fetches when the .meta4 names no piece size (Kiwix's is 4 MiB).
 DEFAULT_PROBE_BYTES = 4 * 1024 * 1024
 
 
-def rank(urls, probe_bytes, bytes_left=None, stop=None, speeds=None, asked=False):
+# ── speed estimates ──
+
+_estimates_lock = threading.Lock()  # writers only; readers take the dict as it is
+_estimates = {}  # host (with port) -> (bytes per second, when measured)
+_estimates_path = None  # the file _estimates was read from
+
+
+def _now():
+    """The clock speed estimates are dated by (seconds since the epoch)."""
+    return time.time()
+
+
+def _key(url):
+    """What a speed estimate is kept under: the URL's host with its port."""
+    return urlparse(url).netloc
+
+
+def _speed_estimates_path():
+    from zimi import server as srv
+
+    return os.path.join(srv.ZIMI_DATA_DIR, "mirror_speeds.json")
+
+
+def load_estimates():
+    """Read the speed estimates for this data directory, once. Called from a
+    download's own thread, never from a request."""
+    global _estimates, _estimates_path
+    path = _speed_estimates_path()
+    with _estimates_lock:
+        if _estimates_path == path:
+            return
+        _estimates, _estimates_path = _read_estimates(path), path
+
+
+def _read_estimates(path):
+    """The estimates saved at `path`; a file that is missing or can't be
+    read, and any entry in it that makes no sense, count as no estimate."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f).get("estimates")
+        entries = saved.items()
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError) as e:
+        log.debug("speed estimates in %s unreadable: %s", path, e)
+        return {}
+    estimates = {}
+    for host, entry in entries:
+        try:
+            bps, measured_at = float(entry["bps"]), float(entry["measured_at"])
+        except (TypeError, KeyError, ValueError):
+            continue
+        if bps > 0 and math.isfinite(bps) and math.isfinite(measured_at):
+            estimates[host] = (bps, measured_at)
+    return estimates
+
+
+_unsaved = False  # estimates changed since the file was last written
+_saver = None  # the thread writing them, while one runs
+# A burst of measurements (a probe's) is written once, this long after the first.
+SAVE_DELAY_SECONDS = 1.0
+
+
+def _save_soon():
+    """Write the estimates in the background, shortly. Called holding
+    _estimates_lock."""
+    global _unsaved, _saver
+    _unsaved = True
+    if _saver is None:
+        _saver = threading.Thread(target=_save_while_unsaved, name="mirror-speeds-save", daemon=True)
+        _saver.start()
+
+
+def _save_while_unsaved():
+    global _saver
+    while True:
+        time.sleep(SAVE_DELAY_SECONDS)
+        if not _save_now():
+            with _estimates_lock:
+                if not _unsaved:
+                    _saver = None
+                    return
+
+
+def _save_now():
+    """Write the estimates if they changed; whether anything was written."""
+    global _unsaved
+    from zimi import server as srv
+
+    with _estimates_lock:
+        if not _unsaved:
+            return False
+        _unsaved = False
+        estimates, path = _estimates, _estimates_path
+    # Logs, rather than raises, when it cannot write (the data directory gone).
+    srv._atomic_write_json(
+        path,
+        {"estimates": {host: {"bps": bps, "measured_at": at} for host, (bps, at) in estimates.items()}},
+    )
+    return True
+
+
+atexit.register(_save_now)  # what the last second measured
+
+
+def fresh_estimates(urls):
+    """{url: (bytes per second, when measured)} for each of `urls` with a
+    fresh speed estimate, from memory only (no disk read: the downloads status
+    calls this)."""
+    estimates, now = _estimates, _now()
+    found = {}
+    for url in urls:
+        estimate = _fresh(estimates.get(_key(url)), now)
+        if estimate:
+            found[url] = estimate
+    return found
+
+
+def _fresh(estimate, now):
+    """`estimate`, or None when there is none or it is too old to go by."""
+    if estimate and now - estimate[1] <= ESTIMATE_FRESH_SECONDS:
+        return estimate
+    return None
+
+
+def record(url, bps, weight=BLEND_WEIGHT):
+    """A measurement of `url`'s download mirror, `bps` bytes per second,
+    blended into its speed estimate at `weight`; with no estimate, it is the
+    estimate."""
+    global _estimates
+    load_estimates()
+    with _estimates_lock:
+        estimates = dict(_estimates)  # readers keep the dict they took
+        old = _fresh(estimates.get(_key(url)), _now())
+        if old:
+            bps = old[0] + weight * (bps - old[0])
+        estimates[_key(url)] = (float(bps), _now())
+        _estimates = estimates
+        _save_soon()
+
+
+# ── ranking ──
+
+
+def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
     """`urls` (download mirrors in Kiwix's order), fastest first.
 
+    The ranking is by speed estimate. Only the download mirrors with no
+    fresh estimate are probed (`asked`: a person asked for the fastest, so
+    every one is probed, however little is left to fetch), and the probe's
+    results blend into the estimates first. Mirrors with no estimate follow,
+    in Kiwix's order. Nothing is probed for a single download mirror, too
+    little (or an unknown amount) left to fetch, or with ZIMI_OFFLINE set.
     `bytes_left` is what the download still has to fetch (None: unknown).
-    Mirrors the probe could not time (refused, failed, ended early) follow
-    the timed ones, in Kiwix's order; with none timed, a single download
-    mirror, too little (or an unknown amount) left to fetch, or ZIMI_OFFLINE
-    set, Kiwix's order is returned as it is.
     `stop()` turning true (the download was cancelled or paused) ends the
     wait at once; already true, nothing is probed.
-    `speeds`, a dict, gets the bytes per second of each mirror the probe
-    timed. `asked`: a person asked for the fastest, so it is probed however
-    little is left to fetch.
     """
     from zimi import p2p
 
@@ -38,15 +195,22 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, speeds=None, asked=False
     stop = stop or (lambda: False)
     if len(urls) < 2 or stop():  # nothing to choose between, or no one waiting
         return urls
-    if not asked and (bytes_left is None or bytes_left < PROBE_MIN_BYTES_LEFT):
-        return urls
-    if p2p.is_offline():  # ZIMI_OFFLINE: no request leaves for a probe
-        return urls
-    found = _probe_all(urls, probe_bytes, stop)
-    if speeds is not None:
-        speeds.update(found)
-    timed = sorted((u for u in urls if found.get(u)), key=lambda u: -found[u])
-    return timed + [u for u in urls if not found.get(u)]
+    load_estimates()
+    known = fresh_estimates(urls)
+    unknown = urls if asked else [u for u in urls if u not in known]
+    probe = (
+        unknown
+        and (asked or (bytes_left is not None and bytes_left >= PROBE_MIN_BYTES_LEFT))
+        and not p2p.is_offline()  # ZIMI_OFFLINE: no request leaves for a probe
+    )
+    if probe:
+        found = _probe_all(unknown, probe_bytes, stop)
+        if not stop():  # a probe Pause cut short measured too little to keep
+            for url, bps in found.items():
+                record(url, bps)
+        known = fresh_estimates(urls)
+    timed = sorted((u for u in urls if u in known), key=lambda u: -known[u][0])
+    return timed + [u for u in urls if u not in known]
 
 
 class _ProbeRun:

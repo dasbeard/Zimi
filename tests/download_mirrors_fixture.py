@@ -255,11 +255,12 @@ class MirrorSet:
     is a redirector); it serves the file too, so it works as the fallback.
     """
 
-    def __init__(self, cert, key, filename, body, countries):
+    def __init__(self, cert, key, filename, body, countries, mirrors=None):
         self.filename = filename
         self.body = body
         self.origin = FakeMirror(cert, key, filename, body, "")
-        self.mirrors = [FakeMirror(cert, key, filename, body, c) for c in countries]
+        self.own = mirrors is None  # its download mirrors are its own to close
+        self.mirrors = [FakeMirror(cert, key, filename, body, c) for c in countries] if self.own else mirrors
         self.set_meta4()
 
     def set_meta4(self, listed=None, **kw):
@@ -272,7 +273,7 @@ class MirrorSet:
         return self.origin.url + ".meta4"
 
     def close(self):
-        for m in [self.origin, *self.mirrors]:
+        for m in [self.origin, *(self.mirrors if self.own else ())]:
             m.close()
 
 
@@ -281,7 +282,9 @@ def download_mirrors(monkeypatch, tmp_path):
     """Start fake download mirrors and point the download engine at them.
 
     Returns a factory: `download_mirrors(countries=("us", "nl", "fr"),
-    body=fake_zim())` gives a MirrorSet. ZIM_DIR and the data dir are
+    body=fake_zim())` gives a MirrorSet; `same_mirrors_as=<a MirrorSet>,
+    filename=...` gives another file, with its own .meta4, on that set's
+    download mirrors (they serve the same bytes for it). ZIM_DIR and the data dir are
     per-test; the engine trusts the fixture's certificate; the starting URL
     passes the Kiwix-host check; libzim validation and post-download
     finalising are stubbed because the payload is not a real ZIM.
@@ -321,8 +324,11 @@ def download_mirrors(monkeypatch, tmp_path):
     before = set(lib._active_downloads)
     sets = []
 
-    def factory(countries=("us", "nl", "fr"), body=None, filename="mirrortest_2026-01.zim"):
-        ms = MirrorSet(cert, key, filename, body or fake_zim(), countries)
+    def factory(countries=("us", "nl", "fr"), body=None, filename="mirrortest_2026-01.zim", same_mirrors_as=None):
+        if same_mirrors_as is not None:
+            # Another file on the same download mirrors (they serve its bytes).
+            body, countries = same_mirrors_as.body, ()
+        ms = MirrorSet(cert, key, filename, body or fake_zim(), countries, same_mirrors_as and same_mirrors_as.mirrors)
         sets.append(ms)
         return ms
 

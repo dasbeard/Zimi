@@ -3990,6 +3990,15 @@ VERIFIED_SAVE_SECONDS = 30.0
 MIRROR_MOVE = "mirror move"
 
 DOWNLOAD_READ_TIMEOUT_SECONDS = 600
+# A running download feeds its download mirror's speed estimate from each
+# stint of reading: when its connection ends (a move, an error, a pause, the
+# end), and this often on a long run.
+STINT_MAX_SECONDS = 600
+# A stint shorter than this, or shorter than a piece, says too little.
+STINT_MIN_SECONDS = 10
+# A stint the speed cap held back for more of its time than this says how
+# fast the cap is, not the download mirror: it records nothing.
+STINT_MAX_CAPPED = 0.1
 DOWNLOAD_READ_BYTES = 65536  # asked of the connection at a time
 
 
@@ -4119,6 +4128,64 @@ def _check_partial(dl, url, tmp_dest, metalink):
     if check.pos > check.verified and dl.get("_tail_from") != url:
         check.mixed_piece = check.piece_of(check.verified)
     return check
+
+
+_reading_now = set()  # ids of the HTTP downloads reading from a download mirror now
+
+
+class _Stint:
+    """One stretch of a download reading from one download mirror, timed for
+    that mirror's speed estimate. It ends when the connection does, at a
+    pause, or after STINT_MAX_SECONDS; paused time is left out, and so is the
+    time the speed cap held the download back.
+
+    Only a download mirror of a .meta4 download is measured (not the direct
+    URL, a peer or another server). Other HTTP downloads reading meanwhile
+    share the bandwidth, so the measurement then counts for less: its blend
+    weight is divided by how many were reading at most.
+    """
+
+    def __init__(self, dl, url):
+        from zimi import mirrorrank
+
+        metalink = dl.get("_metalink")
+        self.counts = bool(metalink) and url in dl.get("mirrors", ())
+        self.piece = (metalink and metalink.piece_length) or mirrorrank.DEFAULT_PROBE_BYTES
+        self.dl_id, self.url = dl.get("id"), url
+        self.started = time.monotonic()
+        self.bytes = 0
+        self.capped = 0.0  # seconds the speed cap held it back
+        self.readers = 1  # the most HTTP downloads reading at once, this one included
+        self.over = False
+        _reading_now.add(self.dl_id)
+
+    def read(self, nbytes):
+        self.bytes += nbytes
+        self.readers = max(self.readers, len(_reading_now))
+
+    def held_back(self, seconds):
+        self.capped += seconds
+
+    def due(self):
+        """Whether it has run long enough to measure and begin another."""
+        return time.monotonic() - self.started >= STINT_MAX_SECONDS
+
+    def end(self, paused=0.0):
+        """The stint is over (`paused`: the seconds of it a pause took up);
+        a long enough one blends into its download mirror's speed estimate."""
+        from zimi import mirrorrank
+
+        if self.over:
+            return
+        self.over = True
+        _reading_now.discard(self.dl_id)
+        took = time.monotonic() - self.started - paused
+        reading = took - self.capped
+        if not self.counts or reading < STINT_MIN_SECONDS or self.bytes < self.piece:
+            return
+        if self.capped > STINT_MAX_CAPPED * took:
+            return  # it measured the speed cap
+        mirrorrank.record(self.url, self.bytes / reading, mirrorrank.BLEND_WEIGHT / self.readers)
 
 
 def _cut_for_a_move(tmp_dest, check):
@@ -4260,14 +4327,21 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
     next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
     bad_piece = None  # where a piece that failed its checksum starts
     try:
+        stint = _Stint(dl, url)  # first, so the finally below always ends it
         with open(tmp_dest, mode) as f:
             while not dl.get("cancelled"):
                 # Pause = freeze the read loop without releasing the slot. The
                 # user can pause some active downloads to give bandwidth to
                 # another.
-                if check and dl.get("paused"):
-                    _save_pending_downloads()  # a pause may be the last of this run
+                if dl.get("paused"):
+                    _reading_now.discard(dl.get("id"))  # it is not reading
+                    if check:
+                        _save_pending_downloads()  # a pause may be the last of this run
+                pause_began = time.monotonic()
                 if _wait_while_paused(dl):
+                    # A pause ends a stint; the time it took counts for nothing.
+                    stint.end(paused=time.monotonic() - pause_began)
+                    stint = _Stint(dl, url)
                     after_pause, since_pause = True, 0
                     if can_resume and sock is not None:
                         # (else nothing could ask it again: no use cutting it short)
@@ -4276,6 +4350,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                         # once and proves nothing.
                         rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
                         survived_bytes = max(PAUSE_SURVIVED_BYTES, PAUSE_SURVIVED_BUFFERS * rcvbuf)
+                _reading_now.add(dl.get("id"))  # reading again, if a pause came and went
                 if dl.get("cancelled"):
                     break
                 if dl.get("_move_to"):
@@ -4284,6 +4359,10 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 if not chunk:
                     break
                 f.write(chunk)
+                stint.read(len(chunk))
+                if stint.due():
+                    stint.end()
+                    stint = _Stint(dl, url)
                 dl["downloaded_bytes"] = dl.get("downloaded_bytes", 0) + len(chunk)
                 bad_piece = check.feed(chunk) if check else None
                 if check:
@@ -4310,8 +4389,10 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 # Global download-speed cap (shared across all HTTP pulls).
                 delay = _download_throttle.consume(len(chunk), _download_rate_bps())
                 if delay > 0:
+                    stint.held_back(delay)
                     time.sleep(delay)
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        stint.end()  # before any new connection below begins its own
         resp.close()
         if dl.get("_move_to") and not dl.get("cancelled"):
             return _cut_for_a_move(tmp_dest, check)  # the move woke the read
@@ -4319,6 +4400,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
             return _download_from_url(dl, url, tmp_dest, True, others_left)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
     finally:
+        stint.end()
         dl.pop("_reading", None)
     resp.close()
     if bad_piece is not None and check.piece_of(bad_piece) == check.mixed_piece:
@@ -4573,6 +4655,11 @@ def _download_thread(dl):
                 # piece checksums later checks read.
                 dl["_metalink"] = fetched
                 dl["mirrors"] = [m.url for m in fetched.mirrors]
+                # Here, off the request path, so the status and the Change
+                # mirror menu can show them from now on, before any probe.
+                from zimi import mirrorrank
+
+                mirrorrank.load_estimates()
         except Exception as e:
             log.debug("meta4 mirror fetch failed (%s) — using direct URL", e)
     try:
@@ -4832,7 +4919,8 @@ def _download_thread(dl):
 
 
 def _rank_download_mirrors(dl, asked=False):
-    """The download's mirrors in the order to try them, from the probe.
+    """The download's mirrors in the order to try them, by speed estimate and
+    the probe.
     `asked`: a person chose "Fastest (test again)", which probes however
     little is left to fetch.
 
@@ -4860,7 +4948,6 @@ def _rank_download_mirrors(dl, asked=False):
         # even for a probe: it stays at the back.
         dropped = dl.get("_mirror_dropped", ())
         usable = [u for u in dl["mirrors"] if u not in dropped]
-        speeds = {}
         dl["probing"] = True
         try:
             ranked = mirrorrank.rank(
@@ -4868,16 +4955,10 @@ def _rank_download_mirrors(dl, asked=False):
                 metalink.piece_length or mirrorrank.DEFAULT_PROBE_BYTES,
                 bytes_left=None if size is None else _bytes_left(dl["dest"], size),
                 stop=stop,
-                speeds=speeds,
                 asked=asked,
             )
         finally:
             dl["probing"] = False
-        # This download's own measurements, for the Change mirror menu.
-        measured_at = time.time()
-        dl.setdefault("_probe_speeds", {}).update(
-            (url, (bps, measured_at)) for url, bps in speeds.items()
-        )
         if dl.get("cancelled") or not stopped:
             return ranked + [u for u in dl["mirrors"] if u in dropped]
 
@@ -5329,13 +5410,15 @@ def _shown_mirror(dl):
 def _mirror_rows(dl):
     """The download's mirrors as the downloads status reports them: each
     download mirror, its country, whether it is the one in use
-    (`_shown_mirror`), and the speed this download's probe measured for it."""
+    (`_shown_mirror`), and its fresh speed estimate, if it has one."""
     current = _shown_mirror(dl)
     failed = dl.get("_mirror_failed", ())
     dropped = dl.get("_mirror_dropped", ())
     metalink = dl.get("_metalink")
     country = {m.url: m.country for m in metalink.mirrors} if metalink else {}
-    measured = dl.get("_probe_speeds", {})
+    from zimi import mirrorrank
+
+    measured = mirrorrank.fresh_estimates(dl.get("mirrors", ()))
     return [
         {
             "url": url,
