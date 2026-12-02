@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "更换下载镜像",
   "dl_mirror_fastest": "最快（重新测试）",
   "dl_mirror_measured": "{speed} MB/s · {when}",
+  "dl_mirror_measured_kb": "{speed} KB/s · {when}",
   "dl_mirror_failed": "出错失败",
   "dl_mirror_dropped": "已弃用：发送了损坏的分块",
   "dl_mirror_lock": "锁定此下载镜像",

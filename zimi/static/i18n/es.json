@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "Cambiar réplica de descarga",
   "dl_mirror_fastest": "La más rápida (probar de nuevo)",
   "dl_mirror_measured": "{speed} MB/s · {when}",
+  "dl_mirror_measured_kb": "{speed} KB/s · {when}",
   "dl_mirror_failed": "falló con un error",
   "dl_mirror_dropped": "descartada: envió un fragmento erróneo",
   "dl_mirror_lock": "Fijar esta réplica de descarga",

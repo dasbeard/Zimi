@@ -1611,13 +1611,49 @@ def _switch_to_direct(dl_id):
     return "switching", 200
 
 
+def _set_hand_pick(dl, url, locked):
+    """`url` is the hand pick now, locked or not."""
+    dl["_hand_picked"] = url
+    dl["mirror_locked"] = locked
+
+
 def _clear_hand_pick(dl):
     """The hand pick is over, and the lock with it: the lock ends with the pick."""
-    dl["_hand_picked"] = None
-    dl["mirror_locked"] = False
+    _set_hand_pick(dl, None, False)
 
 
-def _first(url, urls):
+def _next_move(dl):
+    """The download mirror a mirror move asked for goes to, or None.
+
+    For Fastest, every download mirror is timed again. The move stays asked
+    for while that probe runs, so a Lock or a pick meanwhile applies to where
+    the download goes: a pick replaces it, and a Lock locks the winner.
+    """
+    if dl.get("_move_to") != "fastest":
+        return dl.pop("_move_to", None)
+    winner = None
+    try:
+        dl["mirrors"] = _rank_download_mirrors(dl, asked=True)
+        dropped = dl.get("_mirror_dropped", ())
+        winner = next((u for u in dl["mirrors"] if u not in dropped), None)
+    except Exception as e:
+        # Like the probe at the start: never fails the download or costs it
+        # its bytes. It stays where it is.
+        log.debug("mirror probe failed for %s: %r", dl["filename"], e)
+    with _download_lock:
+        move_to = dl.pop("_move_to", None)
+        if move_to != "fastest":
+            return move_to  # changed while the probe ran
+        if not dl.pop("_lock_next", False):
+            return winner
+        # Lock ticked before the probe ended: on the winner, or with none,
+        # where the download stays.
+        _set_hand_pick(dl, winner or dl.get("_connected_to"), True)
+        _persist_pending_downloads()
+    return winner
+
+
+def _to_front(url, urls):
     """`urls` with `url` moved to the front, the rest in their order."""
     return [url] + [u for u in urls if u != url]
 
@@ -1636,7 +1672,7 @@ def _lock_where_going(dl, locked):
     dl.pop("_lock_next", None)
     target = going or dl.get("_connected_to") or dl.get("_mirror_url")
     if target:
-        dl["_hand_picked"] = target
+        _set_hand_pick(dl, target, locked)
 
 
 def _wake_read(dl):
@@ -1656,7 +1692,7 @@ def _change_mirror(dl_id, mirror, locked=None):
     mirror move). Returns (status, code).
 
     status: "moving" | "not_found" | "already_done" | "not_http" | "not_listed"
-    | "bad_lock"
+    | "bad_lock" | "nothing_asked"
 
     `mirror` None with `locked` true or false: Lock alone, on the download
     mirror in use, or the one a move asked for is going to.
@@ -1675,7 +1711,9 @@ def _change_mirror(dl_id, mirror, locked=None):
             return "not_http", 400
         if locked is not None and not isinstance(locked, bool):
             return "bad_lock", 400
-        if mirror is None and locked is not None:
+        if mirror is None and locked is None:
+            return "nothing_asked", 400
+        if mirror is None:
             _lock_where_going(dl, locked)
             _persist_pending_downloads()
             return "moving", 200
@@ -1702,9 +1740,8 @@ def _change_mirror(dl_id, mirror, locked=None):
             # Shown as the one in use at once, though a paused download moves
             # only when it resumes.
             dl["_mirror_url"] = mirror
-            dl["_hand_picked"] = mirror
-            if locked is not None:  # (left out: the lock stays as it is)
-                dl["mirror_locked"] = locked
+            # (Lock left out: it stays as it is)
+            _set_hand_pick(dl, mirror, dl.get("mirror_locked", False) if locked is None else locked)
         _persist_pending_downloads()  # a restart keeps the pick and its lock
     return "moving", 200
 
@@ -4204,12 +4241,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 if dl.get("cancelled"):
                     break
                 if dl.get("_move_to"):
-                    # A mirror move: what is past the last whole piece checked
-                    # is cut off, and the next download mirror sends it again.
-                    if check:
-                        f.truncate(check.verified)
-                    resp.close()
-                    return False, MIRROR_MOVE
+                    break  # a mirror move, made below once the file is closed
                 chunk = resp.read(DOWNLOAD_READ_BYTES)
                 if not chunk:
                     break
@@ -4242,14 +4274,14 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 if delay > 0:
                     time.sleep(delay)
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
-        dl.pop("_reading", None)
         resp.close()
         if dl.get("_move_to") and not dl.get("cancelled"):
             return _cut_for_a_move(tmp_dest, check)  # the move woke the read
         if a_pause_may_have_cut_it():
             return _download_from_url(dl, url, tmp_dest, True, others_left)  # resumes from the partial
         return False, f"Transfer error from {urlparse(url).hostname}: {e}"
-    dl.pop("_reading", None)
+    finally:
+        dl.pop("_reading", None)
     resp.close()
     if bad_piece is not None and check.piece_of(bad_piece) == check.mixed_piece:
         # Part of the piece was there before this download mirror sent the rest: no
@@ -4263,6 +4295,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
         return False, f"Bad piece at byte {bad_piece} from {urlparse(url).hostname}"
     if dl.get("cancelled"):
         return True, "Cancelled"
+    if dl.get("_move_to"):
+        # Asked between reads, or a woken read that ended rather than broke.
+        return _cut_for_a_move(tmp_dest, check)
     # Verify size
     if total > 0:
         actual = os.path.getsize(tmp_dest)
@@ -4598,7 +4633,7 @@ def _download_thread(dl):
             hand_picked = dl.get("_hand_picked")
             if hand_picked in dl["mirrors"]:
                 # Picked by hand before a restart: tried first, the ranking after.
-                mirrors = _first(hand_picked, mirrors)
+                mirrors = _to_front(hand_picked, mirrors)
             elif hand_picked:
                 # No longer one of its download mirrors: nothing to keep or lock.
                 _clear_hand_pick(dl)
@@ -4608,25 +4643,10 @@ def _download_thread(dl):
         tried_again = False
         tries = 0
         while queue:
-            move_to = dl.pop("_move_to", None)
-            if move_to == "fastest":
-                # Every download mirror is timed again, and the fastest goes next.
-                try:
-                    dl["mirrors"] = _rank_download_mirrors(dl, asked=True)
-                except Exception as e:
-                    # Like the probe at the start: never fails the download
-                    # or costs it its bytes. It stays where it is.
-                    log.debug("mirror probe failed for %s: %r", dl["filename"], e)
-                dropped = dl.get("_mirror_dropped", ())
-                move_to = next((u for u in dl["mirrors"] if u not in dropped), None)
-                if dl.pop("_lock_next", False) and move_to:
-                    # Lock ticked while the probe was still to come.
-                    dl["_hand_picked"] = move_to
-                    dl["mirror_locked"] = True
-                    _save_pending_downloads()
+            move_to = _next_move(dl)
             if move_to:
                 # The chosen download mirror goes next; the rest keep their order.
-                queue = _first(move_to, queue)
+                queue = _to_front(move_to, queue)
             mirror_url = queue.pop(0)
             if dl.get("cancelled"):
                 dl["done"] = True

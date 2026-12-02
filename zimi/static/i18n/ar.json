@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "تغيير مرآة التنزيل",
   "dl_mirror_fastest": "الأسرع (اختبار مجددًا)",
   "dl_mirror_measured": "{speed} م.ب/ث · {when}",
+  "dl_mirror_measured_kb": "{speed} ك.بايت/ث · {when}",
   "dl_mirror_failed": "فشلت بخطأ",
   "dl_mirror_dropped": "استُبعدت: أرسلت جزءًا تالفًا",
   "dl_mirror_lock": "تثبيت مرآة التنزيل هذه",

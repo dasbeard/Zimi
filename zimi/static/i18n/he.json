@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "החלפת מראת הורדה",
   "dl_mirror_fastest": "המהירה ביותר (בדיקה חוזרת)",
   "dl_mirror_measured": "{speed} MB/s · {when}",
+  "dl_mirror_measured_kb": "{speed} KB/s · {when}",
   "dl_mirror_failed": "נכשלה עם שגיאה",
   "dl_mirror_dropped": "הוסרה: שלחה חתיכה פגומה",
   "dl_mirror_lock": "נעילת מראת ההורדה הזו",

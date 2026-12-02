@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "Download-Spiegel wechseln",
   "dl_mirror_fastest": "Schnellster (neu testen)",
   "dl_mirror_measured": "{speed} MB/s · {when}",
+  "dl_mirror_measured_kb": "{speed} KB/s · {when}",
   "dl_mirror_failed": "mit einem Fehler gescheitert",
   "dl_mirror_dropped": "entfernt: hat ein fehlerhaftes Stück gesendet",
   "dl_mirror_lock": "Diesen Download-Spiegel sperren",

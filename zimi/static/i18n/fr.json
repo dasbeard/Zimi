@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "Changer de miroir de téléchargement",
   "dl_mirror_fastest": "Le plus rapide (tester à nouveau)",
   "dl_mirror_measured": "{speed} Mo/s · {when}",
+  "dl_mirror_measured_kb": "{speed} Ko/s · {when}",
   "dl_mirror_failed": "a échoué avec une erreur",
   "dl_mirror_dropped": "écarté : a envoyé un morceau erroné",
   "dl_mirror_lock": "Verrouiller ce miroir de téléchargement",

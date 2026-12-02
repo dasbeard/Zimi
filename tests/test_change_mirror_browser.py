@@ -63,7 +63,8 @@ def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):
     mirrors = download_mirrors(countries=("us", "nl", "fr"))
     us, nl, fr = mirrors.mirrors
     us.corrupt_piece = 1  # fastest in the probe, then dropped for a bad piece
-    nl.chunk_delay = fr.chunk_delay = SLOW
+    nl.chunk_delay = SLOW
+    fr.chunk_delay = 0.3  # about 50 KB/s: under 0.1 MB/s, shown in KB/s
     dl_id, err = lib._start_download(mirrors.meta4_url, size_bytes=len(mirrors.body))
     assert err is None, err
     assert wait_for(lambda: _active(dl_id) and _active(dl_id) != [us.host]), "never left us"
@@ -100,11 +101,15 @@ def test_the_mirror_chip_opens_change_mirror_and_picks_and_locks(served):
                 item = menu.locator(f'.ctx-item[data-url="{m.url}"]')
                 assert m.host in item.inner_text() and m.country.upper() in item.inner_text()
             # Each was timed by this download's probe: a speed and how long ago.
-            # In MB/s as the download row counts them (MiB), to one decimal.
+            # In MB/s as the download row counts them (MiB), to one decimal;
+            # under 0.1 MB/s in whole KB/s rather than "0.0 MB/s".
             speeds = {r["url"]: r["speed_bps"] for r in download_status(dl_id)["mirrors"]}
+            assert speeds[fr.url] < 0.1 * 1048576, speeds
             for m in (us, nl, fr):  # us, fast on loopback, tells MB from MiB
                 shown = menu.locator(f'.ctx-item[data-url="{m.url}"]').inner_text()
-                assert f"{speeds[m.url] / 1048576:.1f} MB/s" in shown, (shown, speeds[m.url])
+                bps = speeds[m.url]
+                want = f"{bps / 1048576:.1f} MB/s" if bps >= 0.1 * 1048576 else f"{int(bps / 1024 + 0.5)} KB/s"
+                assert want in shown, (shown, bps)
             dropped = menu.locator(f'.ctx-item[data-url="{us.url}"]')
             assert "disabled" in dropped.get_attribute("class")
             assert dropped.get_attribute("aria-disabled") == "true"

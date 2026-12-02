@@ -8032,8 +8032,14 @@ function _openChangeMirror(btn, id) {
     var off = r.state === 'failed' || r.state === 'dropped';
     var bits = [esc(r.host)];
     if (r.country) bits.push(esc(String(r.country).toUpperCase()));
-    // MB/s as the download row counts them (MiB), in the language's own digits.
-    if (r.speed_bps) bits.push(tH('dl_mirror_measured', {speed: fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}), when: _relTime(r.measured_at)}));
+    // MB/s as the download row counts them (MiB), in the language's own digits;
+    // under 0.1 MB/s, whole KB/s rather than "0.0".
+    if (r.speed_bps) {
+      var kb = r.speed_bps < 0.1 * 1024 * 1024;
+      bits.push(tH(kb ? 'dl_mirror_measured_kb' : 'dl_mirror_measured', {
+        speed: kb ? fmtNum(Math.round(r.speed_bps / 1024)) : fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}),
+        when: _relTime(r.measured_at)}));
+    }
     if (off) bits.push(tH(r.state === 'dropped' ? 'dl_mirror_dropped' : 'dl_mirror_failed'));
     h += '<div class="ctx-item ctx-mirror' + (off ? ' disabled' : '') + '"' +
       (off ? ' aria-disabled="true"' : ' data-action="pick"') + ' data-url="' + escAttr(r.url) + '">' +

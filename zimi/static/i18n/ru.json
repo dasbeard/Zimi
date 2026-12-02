@@ -1789,6 +1789,7 @@
   "dl_change_mirror_tip": "Сменить зеркало загрузки",
   "dl_mirror_fastest": "Самое быстрое (проверить снова)",
   "dl_mirror_measured": "{speed} МБ/с · {when}",
+  "dl_mirror_measured_kb": "{speed} КБ/с · {when}",
   "dl_mirror_failed": "сбой с ошибкой",
   "dl_mirror_dropped": "исключено: прислало повреждённый фрагмент",
   "dl_mirror_lock": "Закрепить это зеркало загрузки",

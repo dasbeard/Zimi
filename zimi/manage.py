@@ -7059,6 +7059,8 @@ def handle_manage_post(handler, parsed, data):
             return handler._json(400, {"error": "Not one of this download's download mirrors"})
         if status == "bad_lock":
             return handler._json(400, {"error": "Lock must be true or false"})
+        if status == "nothing_asked":
+            return handler._json(400, {"error": "Nothing to change"})
         return handler._json(code, {"status": status, "id": dl_id})
 
     elif parsed.path == "/manage/clear-downloads":
