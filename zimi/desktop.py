@@ -630,7 +630,13 @@ class DesktopAPI:
 
     def restart(self):
         """Restart the app (caught by restart loop in wrapper)."""
-        os._exit(42)
+        try:
+            from zimi import library
+
+            # os._exit runs no exit hooks: save what Quit's hook saves first.
+            library._end_stints_at_exit()
+        finally:
+            os._exit(42)
 
 
 # ---------------------------------------------------------------------------

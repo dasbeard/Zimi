@@ -74,7 +74,7 @@ def load_estimates():
         if _estimates_path == path:
             return
         # What was measured for the last data directory is saved there, never here.
-        left = (_estimates, _estimates_path) if _unsaved else None
+        left = _copy() if _unsaved else None
         _estimates, _estimates_path, _unsaved = _read_estimates(path), path, False
     if left:
         _write(*left)
@@ -95,18 +95,49 @@ def _read_estimates(path):
         return {}
     estimates = {}
     for host, entry in entries:
-        try:
-            bps, measured_at = float(entry["bps"]), float(entry["measured_at"])
-        except (TypeError, KeyError, ValueError):
-            continue
-        if bps > 0 and math.isfinite(bps) and math.isfinite(measured_at):
-            estimates[host] = Estimate(bps, measured_at)
+        estimate = _estimate(entry)
+        if estimate:
+            estimates[host] = estimate
     return estimates
+
+
+def _estimate(entry):
+    """A saved {"bps": ..., "measured_at": ...} as an Estimate, or None when
+    it makes no sense (not a mapping, a speed that is not a positive finite
+    number, a date that is not a finite one)."""
+    try:
+        bps, measured_at = float(entry["bps"]), float(entry["measured_at"])
+    except (TypeError, KeyError, ValueError, OverflowError):
+        return None
+    if bps > 0 and math.isfinite(bps) and math.isfinite(measured_at):
+        return Estimate(bps, measured_at)
+    return None
+
+
+def saved_probe_results(probed):
+    """What a pending download saves of its own probe results ({url:
+    Estimate}), for probe_results to read back after a restart."""
+    return {url: e._asdict() for url, e in (probed or {}).items()}
+
+
+def probe_results(saved):
+    """{url: Estimate} from what a pending download saved of its own probe
+    results; anything in it that makes no sense counts as none."""
+    if not isinstance(saved, dict):
+        return {}
+    found = {}
+    for url, entry in saved.items():
+        estimate = _estimate(entry)
+        if estimate:
+            found[url] = estimate
+    return found
 
 
 _unsaved = False  # estimates changed since the file was last written
 _saver = None  # the thread writing them, while one runs
-_write_lock = threading.Lock()  # held while the file is written: the last write wins
+_write_lock = threading.Lock()  # held while the file is written
+_copies = 0  # copies of the estimates taken to write, numbered in order
+_written = {}  # path -> the number of the copy last written there
 # At Quit, a write already under way gets this long to finish first.
 WRITE_WAIT_SECONDS = 2.0
 # A burst of measurements (a probe's) is written once, this long after the first.
@@ -143,19 +174,31 @@ def save_now():
         if not _unsaved:
             return False
         _unsaved = False
-        estimates, path = _estimates, _estimates_path
-    _write(estimates, path)
+        copy = _copy()
+    _write(*copy)
     return True
 
 
-def _write(estimates, path):
-    """Write `estimates` to `path`, after a write already under way (briefly)."""
+def _copy():
+    """The estimates and their path, numbered, to write. Called holding
+    _estimates_lock, so a later number is a newer copy."""
+    global _copies
+    _copies += 1
+    return _estimates, _estimates_path, _copies
+
+
+def _write(estimates, path, number):
+    """Write copy `number` of the estimates to `path`, after a write already
+    under way (briefly); never over a newer copy written there."""
     from zimi import server as srv
 
     if not _write_lock.acquire(timeout=WRITE_WAIT_SECONDS):
         log.debug("speed estimates not saved: a write took too long")
         return
     try:
+        if _written.get(path, 0) > number:
+            return  # a newer copy got there first
+        _written[path] = number
         # Logs, rather than raises, when it cannot write (the data directory gone).
         srv._atomic_write_json(
             path,
@@ -223,8 +266,11 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
     unknown amount) left to fetch, or with ZIMI_OFFLINE set.
     `bytes_left` is what the download still has to fetch (None: unknown).
     `stop()` turning true (the download was cancelled or paused) ends the
-    wait at once; already true, nothing is probed. `probed` (a dict) gets
-    an Estimate for each download mirror this probe timed.
+    wait at once; already true, nothing is probed. `probed` (a dict): this
+    download's own probe results; while fresh, each counts in place of its
+    download mirror's saved estimate (it is known: not probed again unless
+    asked). It gets an Estimate for each download mirror this probe timed,
+    and loses the one of each it probed but could not time.
     """
     from zimi import p2p
 
@@ -233,7 +279,7 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
     if len(urls) < 2 or stop():  # nothing to choose between, or no one waiting
         return urls
     load_estimates()
-    known = fresh_estimates(urls)
+    known = fresh_estimates(urls, probed)  # this download's own probe first
     unknown = urls if asked else [u for u in urls if u not in known]
     probe = (
         unknown
@@ -249,9 +295,14 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
                 record(url, bps, BLEND_WEIGHT / len(unknown))
                 if probed is not None:
                     probed[url] = Estimate(bps, _now())
+            for url in unknown:
+                if url not in found and probed is not None:
+                    # Not timed this time: what an earlier probe measured
+                    # gives way to the saved estimate it is now ordered by.
+                    probed.pop(url, None)
             if asked:
                 first = sorted(found, key=lambda u: -found[u])
-        known = fresh_estimates(urls)
+        known = fresh_estimates(urls, probed)
     rest = [u for u in urls if u not in first]
     timed = sorted((u for u in rest if u in known), key=lambda u: -known[u].bps)
     return first + timed + [u for u in rest if u not in known]

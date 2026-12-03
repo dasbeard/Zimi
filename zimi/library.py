@@ -1341,6 +1341,8 @@ def _persist_pending_downloads():
     them (queue and active slots are otherwise memory-only), and the ones
     the last restart left for a later run. Callers hold _download_lock; the
     write is atomic and tiny."""
+    from zimi import mirrorrank
+
     items = []
     here = set()
     for dl in list(_active_downloads.values()) + list(_download_queue):
@@ -1366,6 +1368,9 @@ def _persist_pending_downloads():
                 # choice), and whether it is locked.
                 "mirror": dl.get("_hand_picked"),
                 "mirror_locked": bool(dl.get("mirror_locked")),
+                # What its own mirror probes measured: after a restart it
+                # still goes by them while they are fresh.
+                "probed": mirrorrank.saved_probe_results(dl.get("_probed")),
             }
         )
     for filename in list(_kept_pending):
@@ -1394,7 +1399,7 @@ def resume_pending_downloads():
     try:
         with open(path, encoding="utf-8") as f:
             items = json.load(f).get("pending", [])
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep to read
         return 0
 
     # The manifest is NOT deleted up front: a crash during the resume
@@ -1460,6 +1465,7 @@ def resume_pending_downloads():
                     verified_bytes=it.get("verified_bytes"),
                     mirror=it.get("mirror"),
                     mirror_locked=it.get("mirror_locked"),
+                    probed=it.get("probed"),
                 )
             else:
                 dl_id, err = _start_import(it["url"], it.get("size_bytes"))
@@ -4960,6 +4966,7 @@ def _rank_download_mirrors(dl, asked=False):
     # The catalog's Download button and updates send no size; the .meta4
     # knows it. A download resuming from a partial has only the rest to fetch.
     size = dl.get("size_bytes") or metalink.size
+    probed = dl.setdefault("_probed", {})  # its own probe results: they rank first
     while True:
         _wait_while_paused(dl)
         if dl.get("cancelled"):
@@ -4976,6 +4983,7 @@ def _rank_download_mirrors(dl, asked=False):
         dropped = dl.get("_mirror_dropped", ())
         usable = [u for u in dl["mirrors"] if u not in dropped]
         dl["probing"] = True
+        before = dict(probed)
         try:
             ranked = mirrorrank.rank(
                 usable,
@@ -4983,10 +4991,12 @@ def _rank_download_mirrors(dl, asked=False):
                 bytes_left=None if size is None else _bytes_left(dl["dest"], size),
                 stop=stop,
                 asked=asked,
-                probed=dl.setdefault("_probed", {}),  # in memory only, for its rows
+                probed=probed,
             )
         finally:
             dl["probing"] = False
+        if probed != before:
+            _save_pending_downloads()  # a restart goes by them too
         if dl.get("cancelled") or not stopped:
             return ranked + [u for u in dl["mirrors"] if u in dropped]
 
@@ -5237,7 +5247,7 @@ def _offline_refusal():
 
 
 def _start_download(
-    url, size_bytes=None, actor=None, verified_bytes=None, mirror=None, mirror_locked=None
+    url, size_bytes=None, actor=None, verified_bytes=None, mirror=None, mirror_locked=None, probed=None
 ):
     """Start a background download via urllib. Returns (download_id, error).
 
@@ -5252,6 +5262,8 @@ def _start_download(
     `mirror`, `mirror_locked`: the download mirror picked by hand before a
     restart, tried first if its .meta4 still lists it, and whether it is
     locked.
+    `probed`: what its own mirror probes measured before a restart, as
+    saved (mirrorrank.saved_probe_results).
     """
     refused = _offline_refusal()
     if refused:
@@ -5297,6 +5309,11 @@ def _start_download(
     if isinstance(mirror, str) and mirror:
         extra["_hand_picked"] = mirror
         extra["mirror_locked"] = mirror_locked is True
+    from zimi import mirrorrank
+
+    probe_results = mirrorrank.probe_results(probed)
+    if probe_results:
+        extra["_probed"] = probe_results
     # A download that is a renamed ZIM's successor replaces the old file.
     old_path = _renames.replaced_by(_srv._extract_zim_date(filename)[0])
     if old_path and os.path.isfile(old_path):

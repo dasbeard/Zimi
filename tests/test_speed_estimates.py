@@ -25,6 +25,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     download_status,
     manage_post,
     restart_paused_in_its_check,
+    restart_with_partial,
     speed_estimates_file,
     wait_for,
 )
@@ -296,6 +297,49 @@ def test_estimates_measured_before_the_data_directory_changes_are_saved_there_no
     assert not (after / "mirror_speeds.json").exists(), (after / "mirror_speeds.json").read_text(encoding="utf-8")
 
 
+def test_a_copy_taken_before_a_newer_one_was_written_is_never_written_over_it(monkeypatch, tmp_path):
+    # The background saver takes its copy, then a measurement and a change
+    # of data directory write a newer copy there before the saver gets to.
+    import json
+    import threading
+
+    import zimi.server as srv
+
+    saver_waiting, newer_written, saver_done = threading.Event(), threading.Event(), threading.Event()
+    real = threading.Lock()
+
+    class SaverGoesLast:
+        """The write lock, held from the background saver until the newer copy is written."""
+
+        def acquire(self, timeout=-1):
+            if threading.current_thread().name == "mirror-speeds-save":
+                saver_waiting.set()
+                newer_written.wait(10)
+            return real.acquire(timeout=timeout)
+
+        def release(self):
+            real.release()
+            if threading.current_thread().name == "mirror-speeds-save":
+                saver_done.set()
+
+    monkeypatch.setattr(mirrorrank, "_write_lock", SaverGoesLast())
+    monkeypatch.setattr(mirrorrank, "SAVE_DELAY_SECONDS", 0.05)
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(before))
+    url = "https://mirror.example:8443/x.zim"
+    mirrorrank.record(url, 1e6)
+    assert saver_waiting.wait(5), "the saver never took its copy"
+    mirrorrank.record(url, 3e6)  # 2e6 now
+    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(after))
+    mirrorrank.load_estimates()  # writes the newer copy to before/
+    newer_written.set()
+    assert saver_done.wait(5), "the saver never finished"
+    saved = json.loads((before / "mirror_speeds.json").read_text(encoding="utf-8"))
+    assert saved["estimates"]["mirror.example:8443"]["bps"] == 2e6, "an older copy was written last"
+
+
 def test_estimates_survive_a_restart(download_mirrors, monkeypatch, tmp_path):
     mirrors = download_mirrors(countries=("us", "nl", "fr"))
     before = _speeds(_finish(_start(mirrors)))
@@ -425,19 +469,20 @@ def test_what_arrived_during_a_pause_does_not_count_as_reading(download_mirrors,
     # of the file, too: only what came before the pause measures.
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 4 * 1024 * 1024)
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
-    mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=40))  # 2.5 MB
+    mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=24))  # 1.5 MiB
     (us,) = mirrors.mirrors
-    us.chunk_delay = 0.02  # at most 16 KiB per 0.02 s: 800 KiB/s
+    us.chunk_delay = 0.04  # at most 16 KiB per 0.04 s: 400 KiB/s
     dl_id = _start(mirrors)
     assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 640 * 1024), "never got going"
     manage_post("/manage/pause", id=dl_id)
-    time.sleep(2)  # up to 1.6 MiB arrives meanwhile, as much as the system buffers
+    time.sleep(2)  # up to 800 KiB arrives meanwhile, as much as the system buffers
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
-    # What came before the pause, at the download mirror's speed. Counted,
-    # the read of the pause's bytes at once (640 KiB here on macOS) puts the
-    # estimate over 800 KiB/s.
-    assert _speeds(row)[us.host] and 400 * 1024 < _speeds(row)[us.host] < 800 * 1024, _speeds(row)
+    # What came before the pause, at the download mirror's speed (a little
+    # over 400 KiB/s where sleeps run short). Counted, the read of the
+    # pause's bytes at once (640 KiB on macOS) with the 256 KiB or so left
+    # after it puts the estimate well over 600 KiB/s.
+    assert _speeds(row)[us.host] and 200 * 1024 < _speeds(row)[us.host] < 600 * 1024, _speeds(row)
 
 
 @pytest.mark.parametrize("how", ["a .meta4 falling back to the direct URL", "no .meta4"])
@@ -627,6 +672,34 @@ def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path
     assert 40 * 1024 < bps < 100 * 1024, bps
 
 
+def test_the_desktop_apps_restart_keeps_what_the_running_download_measured(
+    download_mirrors, short_stints, monkeypatch
+):
+    # Changing the library folder in the desktop app restarts it at once,
+    # with no exit hooks: it saves first, as Quit does.
+    import json
+
+    from download_mirrors_fixture import fake_zim
+
+    import zimi.server as srv
+    from zimi import desktop
+
+    mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=40))  # 2.5 MB
+    (us,) = mirrors.mirrors
+    us.chunk_delay = SLOW  # at most 16 KiB per 0.05 s: about 330 KB/s
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 3 * PIECE), "never got going"
+    exits = []
+    monkeypatch.setattr(os, "_exit", exits.append)
+    desktop.DesktopAPI(None, {}).restart()
+    assert exits == [42]
+    path = os.path.join(srv.ZIMI_DATA_DIR, "mirror_speeds.json")
+    assert os.path.exists(path), "nothing was saved"
+    with open(path, encoding="utf-8") as f:
+        bps = json.load(f)["estimates"][us.host]["bps"]
+    assert 150 * 1024 < bps < 330 * 1024, bps
+
+
 def test_a_download_paused_across_a_restart_shows_the_saved_estimates(download_mirrors, monkeypatch, tmp_path):
     # The Change mirror menu of a download still paused after a restart,
     # before it has probed or fetched anything, shows what was measured before.
@@ -696,3 +769,180 @@ def test_a_download_measures_its_download_mirror_after_a_pause(download_mirrors,
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
     assert _speeds(row)[us.host], "what it read after the pause was not measured"
+
+
+# ── this download's probe across a restart ──
+
+
+def _probe_results(results):
+    """What a pending download's record saves of its own probe: each
+    download mirror URL's (bytes per second, measured_at)."""
+    return {url: {"bps": bps, "measured_at": at} for url, (bps, at) in results.items()}
+
+
+def test_a_restart_keeps_what_this_downloads_probe_measured(download_mirrors, monkeypatch, tmp_path):
+    # Fastest measured us slow, but its saved estimate moved only a sixth of
+    # the way: after a restart the download still goes by its probe.
+    import time
+
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    now = time.time()
+    _restart_with(monkeypatch, tmp_path, speed_estimates_file({us.host: (41.8e6, now - 3600)}))
+    fr.chunk_delay = SLOW  # nothing known about it: probed, and slower than nl
+    dl_id = restart_with_partial(
+        mirrors, mirrors.body[:PIECE],
+        probed=_probe_results({us.url: (0.54e6, now - 600), nl.url: (5e6, now - 600)}),
+    )
+    row = _finish(dl_id)
+    assert active_hosts(row) == [nl.host], "started on the saved estimate, not this download's probe"
+    assert _probed(mirrors) == [fr], "a download mirror with a fresh probe result was probed again"
+    speeds = _speeds(row)
+    assert speeds[us.host] == 0.54e6 and speeds[nl.host] == 5e6, speeds
+    assert [r["host"] for r in row["mirrors"]] == [nl.host, us.host, fr.host]
+    # The saved estimate is as it was: nothing new measured us.
+    assert mirrorrank.fresh_estimates([us.url])[us.url].bps == 41.8e6
+
+
+@pytest.mark.parametrize("when", [-25 * 3600, 3600], ids=["over 24 h ago", "an hour ahead"])
+def test_a_saved_probe_result_that_is_not_fresh_gives_way_to_the_saved_estimate(
+    download_mirrors, monkeypatch, tmp_path, when
+):
+    import time
+
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    us, nl, fr = mirrors.mirrors
+    now = time.time()
+    _restart_with(
+        monkeypatch, tmp_path,
+        speed_estimates_file({us.host: (41.8e6, now - 60), nl.host: (5e6, now - 60), fr.host: (2e6, now - 60)}),
+    )
+    dl_id = restart_with_partial(
+        mirrors, mirrors.body[:PIECE],
+        probed=_probe_results({us.url: (0.54e6, now + when), nl.url: (0.3e6, now - 60)}),
+    )
+    row = _finish(dl_id)
+    assert _probed(mirrors) == []
+    assert active_hosts(row) == [us.host]
+    assert _speeds(row) == {us.host: 41.8e6, fr.host: 2e6, nl.host: 0.3e6}
+    assert [r["host"] for r in row["mirrors"]] == [us.host, fr.host, nl.host]
+
+
+def _deep(depth):
+    value = {"bps": 5e6, "measured_at": 0}
+    for _ in range(depth):
+        value = {"bps": value}
+    return value
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "fast",
+        [1, 2],
+        {"bps": "fast", "measured_at": "now"},
+        {"bps": -5e6},
+        {"bps": 0},
+        {"bps": float("nan")},
+        {"bps": float("inf")},
+        {"bps": 10**400},
+        {"measured_at": float("nan")},
+        {"measured_at": None},
+        {"bps": [5e6]},
+        _deep(200),
+    ],
+    ids=lambda v: repr(v)[:40],
+)
+def test_a_malformed_saved_probe_result_counts_as_none(download_mirrors, monkeypatch, tmp_path, broken):
+    import time
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    now = time.time()
+    _restart_with(monkeypatch, tmp_path, None)
+    good = {"bps": 5e6, "measured_at": now - 60}
+    entry = {**good, **broken} if isinstance(broken, dict) and len(broken) < 2 else broken
+    dl_id = restart_with_partial(
+        mirrors, mirrors.body[:PIECE], probed={us.url: entry, nl.url: good},
+    )
+    row = _finish(dl_id)
+    assert _probed(mirrors) == [us], "a malformed probe result counted, or a good one did not"
+    assert _speeds(row)[nl.host] == 5e6
+
+
+@pytest.mark.parametrize("probed", ["fast", [1, 2], None, 7, {"": []}], ids=repr)
+def test_saved_probe_results_that_are_not_a_mapping_count_as_none(download_mirrors, monkeypatch, tmp_path, probed):
+    mirrors = download_mirrors(countries=("us", "nl"))
+    _restart_with(monkeypatch, tmp_path, None)
+    row = _finish(restart_with_partial(mirrors, mirrors.body[:PIECE], probed=probed))
+    assert _probed(mirrors) == mirrors.mirrors
+
+
+def test_a_downloads_file_nested_too_deep_to_read_is_skipped_quietly(download_mirrors, monkeypatch, tmp_path):
+    import json
+
+    download_mirrors(countries=("us", "nl"))
+    _restart_with(monkeypatch, tmp_path, None)
+    with open(lib._pending_downloads_path(), "w", encoding="utf-8") as f:
+        f.write('{"pending": [{"probed": ' + "[" * 200000 + "]" * 200000 + "}]}")
+    assert lib.resume_pending_downloads() == 0
+    with pytest.raises(RecursionError):
+        json.loads("[" * 200000 + "]" * 200000)  # what the file holds is past json's reach
+
+
+def test_fastest_saves_what_its_probe_measured_with_the_pending_download(download_mirrors):
+    import json
+
+    from download_mirrors_fixture import fake_zim
+
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=40))  # 2.5 MB
+    us, nl = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW  # about 8 s: long enough to ask for Fastest
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    probed_before = _speeds(download_status(dl_id))  # the start's probe
+    for m in mirrors.mirrors:
+        m.requests.clear()
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    assert wait_for(lambda: _probed(mirrors) == mirrors.mirrors and not download_status(dl_id)["probing"]), (
+        "Fastest never probed"
+    )
+
+    def saved():
+        with open(lib._pending_downloads_path(), encoding="utf-8") as f:
+            pending = json.load(f)["pending"]
+        return pending[0].get("probed") or {} if pending else {}
+
+    row = download_status(dl_id)
+    assert wait_for(lambda: set(saved()) == {us.url, nl.url}), saved()
+    for m in mirrors.mirrors:
+        # The rows round.
+        assert round(saved()[m.url]["bps"]) == _speeds(row)[m.host] != probed_before[m.host], (saved(), row)
+
+
+def test_a_second_fastest_that_cannot_time_a_download_mirror_shows_its_saved_estimate(download_mirrors):
+    # Its row agrees with the order: a download mirror this Fastest could not
+    # time is ordered by its saved estimate, so its row shows that, not what
+    # the Fastest before measured.
+    from download_mirrors_fixture import fake_zim
+
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=40))  # 2.5 MB
+    us, nl = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW  # about 8 s: long enough for two Fastests
+    dl_id = _start(mirrors)
+
+    def fastest():
+        for m in mirrors.mirrors:
+            m.requests.clear()
+        assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+        assert wait_for(lambda: _probed(mirrors) and not download_status(dl_id)["probing"]), "never probed"
+
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    fastest()
+    first = _speeds(download_status(dl_id))[nl.host]
+    nl.fail_first = 1  # refuses the next probe
+    fastest()
+    assert nl.requests[:1] == [_PROBE] and nl.fail_first == 0, "nl was not asked"
+    saved = mirrorrank.fresh_estimates([nl.url])[nl.url].bps
+    assert saved != first
+    assert _speeds(download_status(dl_id))[nl.host] == round(saved), (first, saved)
