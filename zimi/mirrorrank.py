@@ -28,6 +28,9 @@ PROBE_CAP_SECONDS = 10.0
 BLEND_WEIGHT = 0.5
 # An estimate older than this counts as unknown: its mirror is measured again.
 ESTIMATE_FRESH_SECONDS = 24 * 3600
+# An estimate dated further ahead of the clock than this (the clock was set
+# back, or the file edited) has no telling age: it counts as unknown too.
+ESTIMATE_AHEAD_SECONDS = 5 * 60
 # What a probe fetches when the .meta4 names no piece size (Kiwix's is 4 MiB).
 DEFAULT_PROBE_BYTES = 4 * 1024 * 1024
 
@@ -75,7 +78,8 @@ def _read_estimates(path):
         entries = saved.items()
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, AttributeError) as e:
+    except (OSError, ValueError, AttributeError, RecursionError) as e:
+        # RecursionError: nested too deep for json (a hostile file)
         log.debug("speed estimates in %s unreadable: %s", path, e)
         return {}
     estimates = {}
@@ -91,6 +95,9 @@ def _read_estimates(path):
 
 _unsaved = False  # estimates changed since the file was last written
 _saver = None  # the thread writing them, while one runs
+_write_lock = threading.Lock()  # held while the file is written: the last write wins
+# At Quit, a write already under way gets this long to finish first.
+WRITE_WAIT_SECONDS = 2.0
 # A burst of measurements (a probe's) is written once, this long after the first.
 SAVE_DELAY_SECONDS = 1.0
 
@@ -126,15 +133,28 @@ def _save_now():
             return False
         _unsaved = False
         estimates, path = _estimates, _estimates_path
-    # Logs, rather than raises, when it cannot write (the data directory gone).
-    srv._atomic_write_json(
-        path,
-        {"estimates": {host: {"bps": bps, "measured_at": at} for host, (bps, at) in estimates.items()}},
-    )
+    # The newer estimates are written after an older write under way.
+    if not _write_lock.acquire(timeout=WRITE_WAIT_SECONDS):
+        log.debug("speed estimates not saved: a write took too long")
+        return True
+    try:
+        # Logs, rather than raises, when it cannot write (the data directory gone).
+        srv._atomic_write_json(
+            path,
+            {"estimates": {host: {"bps": bps, "measured_at": at} for host, (bps, at) in estimates.items()}},
+        )
+    finally:
+        _write_lock.release()
     return True
 
 
-atexit.register(_save_now)  # what the last second measured
+def save_at_exit():
+    """Quit: write what the last moments measured, after a write already
+    under way (briefly)."""
+    _save_now()
+
+
+atexit.register(save_at_exit)
 
 
 def fresh_estimates(urls):
@@ -151,8 +171,9 @@ def fresh_estimates(urls):
 
 
 def _fresh(estimate, now):
-    """`estimate`, or None when there is none or it is too old to go by."""
-    if estimate and now - estimate[1] <= ESTIMATE_FRESH_SECONDS:
+    """`estimate`, or None when there is none, it is too old to go by, or
+    it is dated too far ahead of the clock."""
+    if estimate and -ESTIMATE_AHEAD_SECONDS <= now - estimate[1] <= ESTIMATE_FRESH_SECONDS:
         return estimate
     return None
 
@@ -160,17 +181,21 @@ def _fresh(estimate, now):
 def record(url, bps, weight=BLEND_WEIGHT):
     """A measurement of `url`'s download mirror, `bps` bytes per second,
     blended into its speed estimate at `weight`; with no estimate, it is the
-    estimate."""
+    estimate. It never raises: a measurement that cannot be kept never
+    fails the download or the probe that took it."""
     global _estimates
-    load_estimates()
-    with _estimates_lock:
-        estimates = dict(_estimates)  # readers keep the dict they took
-        old = _fresh(estimates.get(_key(url)), _now())
-        if old:
-            bps = old[0] + weight * (bps - old[0])
-        estimates[_key(url)] = (float(bps), _now())
-        _estimates = estimates
-        _save_soon()
+    try:
+        load_estimates()
+        with _estimates_lock:
+            estimates = dict(_estimates)  # readers keep the dict they took
+            old = _fresh(estimates.get(_key(url)), _now())
+            if old:
+                bps = old[0] + weight * (bps - old[0])
+            estimates[_key(url)] = (float(bps), _now())
+            _estimates = estimates
+            _save_soon()
+    except Exception as e:
+        log.debug("speed estimate for %s not kept: %r", _key(url), e)
 
 
 # ── ranking ──
@@ -180,11 +205,13 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
     """`urls` (download mirrors in Kiwix's order), fastest first.
 
     The ranking is by speed estimate. Only the download mirrors with no
-    fresh estimate are probed (`asked`: a person asked for the fastest, so
-    every one is probed, however little is left to fetch), and the probe's
-    results blend into the estimates first. Mirrors with no estimate follow,
-    in Kiwix's order. Nothing is probed for a single download mirror, too
-    little (or an unknown amount) left to fetch, or with ZIMI_OFFLINE set.
+    fresh estimate are probed, and the probe's results blend into the
+    estimates first (at BLEND_WEIGHT shared among the mirrors probed at
+    once). Mirrors with no estimate follow, in Kiwix's order. `asked`: a
+    person asked for the fastest, so every one is probed, however little is
+    left to fetch, and the ones this probe timed come first, by its results.
+    Nothing is probed for a single download mirror, too little (or an
+    unknown amount) left to fetch, or with ZIMI_OFFLINE set.
     `bytes_left` is what the download still has to fetch (None: unknown).
     `stop()` turning true (the download was cancelled or paused) ends the
     wait at once; already true, nothing is probed.
@@ -203,14 +230,19 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
         and (asked or (bytes_left is not None and bytes_left >= PROBE_MIN_BYTES_LEFT))
         and not p2p.is_offline()  # ZIMI_OFFLINE: no request leaves for a probe
     )
+    first = []  # what a person asked to test goes by this probe, not older ones
     if probe:
         found = _probe_all(unknown, probe_bytes, stop)
         if not stop():  # a probe Pause cut short measured too little to keep
             for url, bps in found.items():
-                record(url, bps)
+                # Probed at once, they shared the line: each counts for less.
+                record(url, bps, BLEND_WEIGHT / len(unknown))
+            if asked:
+                first = sorted(found, key=lambda u: -found[u])
         known = fresh_estimates(urls)
-    timed = sorted((u for u in urls if u in known), key=lambda u: -known[u][0])
-    return timed + [u for u in urls if u not in known]
+    rest = [u for u in urls if u not in first]
+    timed = sorted((u for u in rest if u in known), key=lambda u: -known[u][0])
+    return first + timed + [u for u in rest if u not in known]
 
 
 class _ProbeRun:

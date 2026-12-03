@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Downloads start on the fastest Kiwix download mirror, and a running download can change download mirror, or lock one, without starting again.
 - Each piece of a download is checked against Kiwix's checksums: a bad piece is fetched again and its download mirror dropped, and a restart trusts the pieces it already checked.
+- Zimi remembers how fast each download mirror served it, so a download probes only the ones it has not measured in the last day, and Change mirror shows each speed with its age.
 
 ## [1.15.7]
 

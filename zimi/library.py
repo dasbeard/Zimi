@@ -5,6 +5,7 @@ All server state (ZIM_DIR, locks, caches) is accessed via ``zimi.server`` to
 maintain a single source of truth.
 """
 
+import atexit
 import datetime
 import glob
 import gzip
@@ -4131,6 +4132,8 @@ def _check_partial(dl, url, tmp_dest, metalink):
 
 
 _reading_now = set()  # ids of the HTTP downloads reading from a download mirror now
+_open_stints = set()  # every _Stint not yet ended, for Quit to end
+_stints_lock = threading.Lock()  # a stint ends once: in its download, or at Quit
 
 
 class _Stint:
@@ -4145,11 +4148,13 @@ class _Stint:
     weight is divided by how many were reading at most.
     """
 
-    def __init__(self, dl, url):
+    def __init__(self, dl, url, measures=True):
+        """`measures`: False for a stint timed for nothing (it still counts
+        as reading)."""
         from zimi import mirrorrank
 
         metalink = dl.get("_metalink")
-        self.counts = bool(metalink) and url in dl.get("mirrors", ())
+        self.counts = measures and bool(metalink) and url in dl.get("mirrors", ())
         self.piece = (metalink and metalink.piece_length) or mirrorrank.DEFAULT_PROBE_BYTES
         self.dl_id, self.url = dl.get("id"), url
         self.started = time.monotonic()
@@ -4158,6 +4163,8 @@ class _Stint:
         self.readers = 1  # the most HTTP downloads reading at once, this one included
         self.over = False
         _reading_now.add(self.dl_id)
+        with _stints_lock:
+            _open_stints.add(self)
 
     def read(self, nbytes):
         self.bytes += nbytes
@@ -4175,9 +4182,11 @@ class _Stint:
         a long enough one blends into its download mirror's speed estimate."""
         from zimi import mirrorrank
 
-        if self.over:
-            return
-        self.over = True
+        with _stints_lock:
+            if self.over:
+                return
+            self.over = True
+            _open_stints.discard(self)
         _reading_now.discard(self.dl_id)
         took = time.monotonic() - self.started - paused
         reading = took - self.capped
@@ -4186,6 +4195,21 @@ class _Stint:
         if self.capped > STINT_MAX_CAPPED * took:
             return  # it measured the speed cap
         mirrorrank.record(self.url, self.bytes / reading, mirrorrank.BLEND_WEIGHT / self.readers)
+
+
+def _end_stints_at_exit():
+    """Quit: what the running downloads have read so far still measures
+    their download mirrors, and is saved."""
+    from zimi import mirrorrank
+
+    with _stints_lock:
+        stints = list(_open_stints)
+    for stint in stints:
+        stint.end()
+    mirrorrank.save_at_exit()
+
+
+atexit.register(_end_stints_at_exit)
 
 
 def _cut_for_a_move(tmp_dest, check):
@@ -4340,8 +4364,10 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 pause_began = time.monotonic()
                 if _wait_while_paused(dl):
                     # A pause ends a stint; the time it took counts for nothing.
+                    # What arrived during it comes at once and measures
+                    # nothing: the next stint starts once that is read.
                     stint.end(paused=time.monotonic() - pause_began)
-                    stint = _Stint(dl, url)
+                    stint = _Stint(dl, url, measures=False)
                     after_pause, since_pause = True, 0
                     if can_resume and sock is not None:
                         # (else nothing could ask it again: no use cutting it short)
@@ -4384,6 +4410,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                     since_pause += len(chunk)
                     if since_pause >= survived_bytes:
                         after_pause = False
+                        stint.end()
+                        stint = _Stint(dl, url)
                         if sock is not None:
                             sock.settimeout(DOWNLOAD_READ_TIMEOUT_SECONDS)
                 # Global download-speed cap (shared across all HTTP pulls).
