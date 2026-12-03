@@ -13,7 +13,6 @@ to the draft. Now this test fails loudly on the PR before merge.
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -24,41 +23,11 @@ import urllib.request
 
 import pytest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from serve_ready import wait_for_ready  # noqa: E402
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-READY_RE = re.compile(rb"^READY (\d+)\s*$", re.MULTILINE)
-READY_TIMEOUT_SEC = 30
-
-
-def _wait_for_ready(proc: subprocess.Popen, log_path: str) -> int:
-    """Poll the server's stdout file for `READY <port>`. Return the port
-    or raise pytest.fail() with the captured stdout for debugging."""
-    deadline = time.time() + READY_TIMEOUT_SEC
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            with open(log_path, "rb") as f:
-                output = f.read().decode(errors="replace")
-            pytest.fail(
-                f"server exited early with code {proc.returncode}\n--- output ---\n{output}"
-            )
-        try:
-            with open(log_path, "rb") as f:
-                contents = f.read()
-        except OSError:
-            time.sleep(0.2)
-            continue
-        m = READY_RE.search(contents)
-        if m:
-            return int(m.group(1))
-        time.sleep(0.2)
-    proc.kill()
-    with open(log_path, "rb") as f:
-        output = f.read().decode(errors="replace")
-    pytest.fail(
-        f"server did not emit `READY <port>` within {READY_TIMEOUT_SEC}s\n"
-        f"--- output ---\n{output}"
-    )
-
-
 @pytest.fixture
 def serve_subprocess(request):
     """Start `python -m zimi serve --port 0` with an empty ZIM dir, yield
@@ -91,7 +60,7 @@ def serve_subprocess(request):
         )
 
     try:
-        port = _wait_for_ready(proc, log_path)
+        port = wait_for_ready(proc, log_path)
         yield port, log_path
     finally:
         try:
@@ -234,7 +203,7 @@ def test_serve_survives_a_console_that_cannot_encode_its_own_banner():
             stderr=subprocess.STDOUT,
         )
     try:
-        port = _wait_for_ready(proc, log_path)
+        port = wait_for_ready(proc, log_path)
         assert port > 0
         with open(log_path, "rb") as f:
             out = f.read().decode("utf-8", errors="replace")

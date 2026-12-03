@@ -25,7 +25,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import zimi.server as server  # noqa: E402
 
-from tests.test_serve_smoke import REPO_ROOT, _wait_for_ready  # noqa: E402
+from tests.serve_ready import wait_for_ready  # noqa: E402
+from tests.test_serve_smoke import REPO_ROOT  # noqa: E402
 
 
 @pytest.fixture
@@ -393,7 +394,7 @@ def _boot_serve(extra_args, env_overrides):
             stderr=subprocess.STDOUT,
         )
     try:
-        return _wait_for_ready(proc, log_path)
+        return wait_for_ready(proc, log_path)
     finally:
         try:
             proc.terminate()

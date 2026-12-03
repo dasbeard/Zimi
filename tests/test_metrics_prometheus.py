@@ -26,8 +26,10 @@ import urllib.request
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import zimi.http as http  # noqa: E402
+from serve_ready import wait_for_ready  # noqa: E402
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -342,29 +344,7 @@ def test_metrics_rides_the_content_bucket():
 # End to end: a real server, a real scrape, a real credential
 # ────────────────────────────────────────────────────────────────────────────
 
-READY_RE = re.compile(rb"^READY (\d+)\s*$", re.MULTILINE)
-READY_TIMEOUT_SEC = 30
 _API_TOKEN = "test-scrape-token-1234567890"
-
-
-def _wait_for_ready(proc, log_path):
-    deadline = time.time() + READY_TIMEOUT_SEC
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            with open(log_path, "rb") as f:
-                pytest.fail(
-                    f"server exited early:\n{f.read().decode(errors='replace')}"
-                )
-        try:
-            with open(log_path, "rb") as f:
-                m = READY_RE.search(f.read())
-        except OSError:
-            m = None
-        if m:
-            return int(m.group(1))
-        time.sleep(0.2)
-    proc.kill()
-    pytest.fail(f"no READY within {READY_TIMEOUT_SEC}s")
 
 
 @pytest.fixture
@@ -399,7 +379,7 @@ def guarded_server():
             stderr=subprocess.STDOUT,
         )
     try:
-        yield _wait_for_ready(proc, log_path)
+        yield wait_for_ready(proc, log_path)
     finally:
         try:
             proc.terminate()

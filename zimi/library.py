@@ -3280,9 +3280,7 @@ def _save_verified_at_exit():
                 "_verified_bytes" in dl and not dl.get("done")
                 for dl in _active_downloads.values()
             ):
-                _persist_pending_downloads()
-        except Exception as e:
-            log.debug("Could not save pending downloads at exit: %s", e)
+                _persist_pending_downloads()  # never raises
         finally:
             _download_lock.release()
 

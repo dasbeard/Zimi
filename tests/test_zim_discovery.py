@@ -32,7 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import zimi.server as server  # noqa: E402
 
 from tests.conftest_zim import build_fixture_zim  # noqa: E402
-from tests.test_serve_smoke import REPO_ROOT, _wait_for_ready  # noqa: E402
+from tests.serve_ready import wait_for_ready  # noqa: E402
+from tests.test_serve_smoke import REPO_ROOT  # noqa: E402
 
 sys.path.insert(0, os.path.join(REPO_ROOT, "desktop"))
 
@@ -333,7 +334,7 @@ def _boot_and_list(cwd, env_overrides, argv=None):
             stderr=subprocess.STDOUT,
         )
     try:
-        port = _wait_for_ready(proc, log_path)
+        port = wait_for_ready(proc, log_path)
         assert port > 0
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/list", timeout=5) as resp:
             listing = json.loads(resp.read().decode())

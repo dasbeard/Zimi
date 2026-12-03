@@ -19,7 +19,8 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from conftest_zim import build_fixture_zim  # noqa: E402
-from test_serve_smoke import REPO_ROOT, _wait_for_ready  # noqa: E402
+from serve_ready import wait_for_ready  # noqa: E402
+from test_serve_smoke import REPO_ROOT  # noqa: E402
 
 
 def _setup_state(seed_cache):
@@ -49,7 +50,7 @@ def _setup_state(seed_cache):
             cwd=REPO_ROOT, env=env, stdout=log_f, stderr=subprocess.STDOUT,
         )
     try:
-        port = _wait_for_ready(proc, log_path)
+        port = wait_for_ready(proc, log_path)
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/manage/has-password", timeout=10) as r:
             return json.loads(r.read().decode()).get("setup")
     finally:

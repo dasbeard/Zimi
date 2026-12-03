@@ -11,7 +11,6 @@ against a real `zimi serve` started with that file in its data directory.
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -19,8 +18,11 @@ import urllib.request
 
 import pytest
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from serve_ready import wait_for_ready  # noqa: E402
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-READY = re.compile(rb"^READY (\d+)\s*$", re.MULTILINE)
 
 CORRUPT = {
     "nested too deep": b'{"pending": ' + b"[" * 200000 + b"]" * 200000 + b"}",
@@ -101,17 +103,7 @@ def _serve(tmp_path, downloads_json, partials=None, env=None, data_made=False):
             [sys.executable, "-m", "zimi", "serve", "--port", "0"],
             cwd=REPO_ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
         )
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        found = READY.search(log.read_bytes())
-        if found:
-            return proc, int(found.group(1)), data, log
-        if proc.poll() is not None:
-            break
-        time.sleep(0.1)
-    proc.kill()
-    proc.wait(5)
-    pytest.fail(f"zimi serve never started (exit {proc.returncode}):\n{log.read_text(encoding='utf-8', errors='replace')[-3000:]}")
+    return proc, wait_for_ready(proc, log), data, log
 
 
 def _stop(proc):
