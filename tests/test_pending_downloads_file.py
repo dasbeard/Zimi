@@ -1,13 +1,15 @@
 """The pending downloads file (downloads.json): Zimi starts whatever it holds.
 
-A file that cannot be read (nested too deep for json, the wrong shape, a
-number past what Python reads) is corrupt: Zimi starts and serves anyway,
-says so once in its log, and keeps a copy beside it before anything writes
-over it, so the pending downloads in it can still be recovered by hand.
-Driven against a real `zimi serve` started with that file in its data
-directory.
+A file that cannot be parsed (nested too deep for json, the wrong shape, a
+field in a shape Zimi never saves, a number past what Python reads) is
+corrupt: Zimi starts and serves anyway, says so once in its log, and moves it
+aside as downloads.json.corrupt before anything writes over it, so the pending
+downloads in it can still be recovered by hand. As Zimi cannot tell which
+downloads it listed, every partial download is kept for that run. Driven
+against a real `zimi serve` started with that file in its data directory.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -33,12 +35,54 @@ CORRUPT = {
 }
 
 
-def _serve(tmp_path, downloads_json):
+def _record(**fields):
+    """A pending download as Zimi saves one, with `fields` changed."""
+    return {
+        "url": "https://download.kiwix.org/zim/a_2026-01.zim.meta4",
+        "filename": "a_2026-01.zim",
+        "size_bytes": 1000,
+        "source": "",
+        "peer_name": "",
+        "sha256": None,
+        "verified_bytes": None,
+        "mirror": None,
+        "mirror_locked": False,
+        "probed": {},
+        **fields,
+    }
+
+
+# A field the resume reads, in a shape Zimi never saves: the whole file is
+# corrupt, rather than that one download failing to resume or the resume
+# raising.
+BAD_FIELDS = {
+    "a url that is not text": {"url": [1]},
+    "a size that is not a number": {"size_bytes": "big"},
+    "a size past what a float holds": {"size_bytes": float("inf")},  # saved as 1e400 reads back as this
+    "a negative size": {"size_bytes": -1},
+    "a size that is true": {"size_bytes": True},
+    "a source that is not text": {"source": 5},
+    "a peer name that is not text": {"peer_name": [1]},
+    "a checksum that is not text": {"sha256": 7},
+    "a download mirror that is not text": {"mirror": 5},
+    "a lock that is not true or false": {"mirror_locked": "yes"},
+}
+for _name, _fields in BAD_FIELDS.items():
+    CORRUPT[_name] = json.dumps({"pending": [_record(**_fields)]}).replace("Infinity", "1e400").encode()
+
+
+def _serve(tmp_path, downloads_json, partials=None, env=None, data_made=False):
     """Start `zimi serve` with `downloads_json` as its pending downloads
-    file; (process, its port, its data directory, its log path)."""
+    file and `partials` ({name of a .zim.tmp file: its age in hours}) in its
+    library; (process, its port, its data directory, its log path)."""
     zims, data = tmp_path / "zims", tmp_path / "data"
     zims.mkdir()
-    data.mkdir()
+    if not data_made:
+        data.mkdir()
+    for name, hours in (partials or {}).items():
+        (zims / name).write_bytes(b"part of a download")
+        then = time.time() - hours * 3600
+        os.utime(zims / name, (then, then))
     (data / "downloads.json").write_bytes(downloads_json)
     log = tmp_path / "serve.log"
     env = {
@@ -50,6 +94,7 @@ def _serve(tmp_path, downloads_json):
         "ZIMI_PEER_DISCOVERY": "0",
         "ZIMI_OFFLINE": "1",  # nothing it resumes may reach the internet
         "PYTHONUNBUFFERED": "1",
+        **(env or {}),
     }
     with open(log, "wb") as out:
         proc = subprocess.Popen(
@@ -97,8 +142,27 @@ def test_a_corrupt_pending_downloads_file_never_stops_zimi_starting_and_is_kept(
 
 @pytest.mark.parametrize(
     "saved",
-    [b'{"pending": []}', b"{}", b'{"pending": [{"url": "https://download.kiwix.org/zim/a_2026-01.zim"}]}'],
-    ids=["nothing pending", "no list", "a record with no filename"],
+    [
+        b'{"pending": []}',
+        b"{}",
+        b'{"pending": [{"url": "https://download.kiwix.org/zim/a_2026-01.zim"}]}',
+        json.dumps({"pending": [_record()]}).encode(),
+        json.dumps({"pending": [_record(size_bytes=None, verified_bytes=4096, mirror="https://m.example/a.zim",
+                                        mirror_locked=True, sha256="ab" * 32, probed=None)]}).encode(),
+        json.dumps({"pending": [_record(size_bytes=1000.0)]}).encode(),
+        json.dumps({"pending": [_record(size_bytes=10**400)]}).encode(),
+        # A restart reads these two in any shape, and counts a value that
+        # makes no sense as none (test_piece_checks, test_speed_estimates):
+        # the file is not corrupt for it.
+        json.dumps({"pending": [_record(verified_bytes="x")]}).encode(),
+        json.dumps({"pending": [_record(verified_bytes=-5)]}).encode(),
+        json.dumps({"pending": [_record(probed=[1])]}).encode(),
+        json.dumps({"pending": [_record(probed={"https://m.example/a.zim": 1})]}).encode(),
+    ],
+    ids=["nothing pending", "no list", "a record with no filename", "a record as Zimi saves it",
+         "a record with every optional field set", "a size with a fraction",
+         "a size of more bytes than a float holds", "checked bytes that are not a number",
+         "negative checked bytes", "probe results that are not a mapping", "a probe result that makes no sense"],
 )
 def test_a_readable_pending_downloads_file_is_not_set_aside(tmp_path, saved):
     proc, port, data, log = _serve(tmp_path, saved)
@@ -142,3 +206,202 @@ def test_a_pending_downloads_file_that_cannot_be_opened_is_set_aside(tmp_path, m
     assert [r for r in caplog.records if r.levelno == logging.WARNING and "downloads.json" in r.getMessage()]
     assert (tmp_path / "downloads.json.corrupt").is_dir()
     assert (tmp_path / "downloads.json").is_file(), "the resume's save could not write the file"
+
+
+def test_a_corrupt_pending_downloads_file_that_cannot_be_set_aside_is_never_written_over(tmp_path):
+    # Something already holds the name of the copy, so the file cannot be
+    # moved there: Zimi leaves it where it is, and no save that run (the
+    # resume's, the one at exit) writes over it.
+    saved = CORRUPT["a pending entry that is not a record"]
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "downloads.json.corrupt").mkdir()
+    (tmp_path / "data" / "downloads.json.corrupt" / "in the way").write_bytes(b"")
+    proc, port, data, log = _serve(tmp_path, saved, data_made=True)
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=10) as resp:
+            assert resp.status == 200
+        time.sleep(2)  # the resume, in the background, has read the file and saved
+    finally:
+        _stop(proc)
+    assert (data / "downloads.json").read_bytes() == saved, "the unreadable file was written over"
+    said = log.read_text(encoding="utf-8", errors="replace")
+    assert "Traceback" not in said, said[-3000:]
+    assert len([line for line in said.splitlines() if "downloads.json" in line]) == 1, said[-3000:]
+
+
+def _cleanup_partials(port):
+    """What Settings' "clean up partial downloads" removed."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/manage/cleanup-tmp", data=b"{}", method="POST")
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return [r["filename"] for r in json.loads(resp.read())["removed"]]
+
+
+LISTED = "a_2026-01.zim"
+A_LISTED_DOWNLOAD = {"url": "https://download.kiwix.org/zim/a_2026-01.zim.meta4", "filename": LISTED}
+
+
+def test_a_corrupt_pending_downloads_file_keeps_every_partial_that_run(tmp_path):
+    # It lists a download, so its partial is wanted; Zimi cannot tell which
+    # others it lists, so it keeps unrelated partials too: an old one the
+    # startup sweep would remove, and a young one only the cleanup would.
+    saved = json.dumps({"pending": [A_LISTED_DOWNLOAD, 1]}).encode()
+    partials = {LISTED + ".tmp": 48, "other_2026-01.zim.tmp": 48, "young_2026-01.zim.tmp": 1}
+    proc, port, data, log = _serve(tmp_path, saved, partials, env={"ZIMI_MANAGE_OPEN": "1"})
+    try:
+        time.sleep(2)  # the resume, in the background, has read the file and saved a new one
+        assert _cleanup_partials(port) == []
+    finally:
+        _stop(proc)
+    assert sorted(os.listdir(tmp_path / "zims")) == sorted(partials)
+
+
+def test_a_readable_pending_downloads_file_keeps_only_its_partials(tmp_path):
+    # Against the test above: with a file Zimi can read, the cleanup still
+    # removes an old partial no download wants.
+    saved = json.dumps({"pending": [A_LISTED_DOWNLOAD]}).encode()
+    partials = {LISTED + ".tmp": 48, "other_2026-01.zim.tmp": 48, "young_2026-01.zim.tmp": 1}
+    proc, port, data, log = _serve(tmp_path, saved, partials, env={"ZIMI_MANAGE_OPEN": "1"})
+    try:
+        time.sleep(2)
+        assert (tmp_path / "zims" / "young_2026-01.zim.tmp").exists()  # too young for the startup sweep
+        assert _cleanup_partials(port) == ["young_2026-01.zim.tmp"]
+    finally:
+        _stop(proc)
+    assert os.listdir(tmp_path / "zims") == [LISTED + ".tmp"]
+
+
+def _in_process(tmp_path, monkeypatch, downloads_json, partials=()):
+    """This process's Zimi with `downloads_json` as its pending downloads
+    file and `partials` (.zim.tmp names, two days old) in its library; its
+    data directory."""
+    import zimi.server as srv
+
+    zims, data = tmp_path / "zims", tmp_path / "data"
+    zims.mkdir()
+    data.mkdir()
+    for name in partials:
+        (zims / name).write_bytes(b"part of a download")
+        then = time.time() - 48 * 3600
+        os.utime(zims / name, (then, then))
+    monkeypatch.setattr(srv, "ZIM_DIR", str(zims))
+    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(data))
+    (data / "downloads.json").write_bytes(downloads_json)
+    return data
+
+
+def test_a_pending_downloads_file_zimi_cannot_read_now_is_left_alone(tmp_path, monkeypatch, caplog):
+    # A passing failure to read it (no permission, too many open files) is
+    # not corruption: the file stays where it is, and as Zimi cannot tell
+    # what it lists, every partial is kept.
+    import builtins
+    import logging
+
+    import zimi.library as lib
+
+    saved = json.dumps({"pending": [A_LISTED_DOWNLOAD]}).encode()
+    data = _in_process(tmp_path, monkeypatch, saved, ["other_2026-01.zim.tmp"])
+    real_open = builtins.open
+
+    def refusing_open(path, *args, **kwargs):
+        if str(path).endswith("downloads.json"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(lib, "open", refusing_open, raising=False)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        protected, orphaned = lib.classify_partials()
+        assert lib.resume_pending_downloads() == 0
+    assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
+    # Said once, though both read it.
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING and "downloads.json" in r.getMessage()]) == 1
+    assert sorted(os.listdir(data)) == ["downloads.json"]
+    assert (data / "downloads.json").read_bytes() == saved
+    # Nor does a save write over what it could not read.
+    lib._save_pending_downloads()
+    assert (data / "downloads.json").read_bytes() == saved
+
+
+def test_a_peer_name_that_is_not_text_never_stops_the_resume_with_sharing_on(tmp_path, monkeypatch):
+    # With sharing on, the resume waits for the peers its pending downloads
+    # name; a name that is not text made it raise, and the download
+    # scheduler after it never started.
+    import zimi.library as lib
+    from zimi import p2p_discovery
+
+    saved = CORRUPT["a peer name that is not text"].replace(b'"source": ""', b'"source": "peer"')
+    data = _in_process(tmp_path, monkeypatch, saved)
+    monkeypatch.setattr(p2p_discovery, "is_share_enabled", lambda: True)
+    monkeypatch.setattr(p2p_discovery, "get_peers", lambda: [])
+    assert lib.resume_pending_downloads() == 0
+    assert (data / "downloads.json.corrupt").read_bytes() == saved
+
+
+def test_reading_the_pending_downloads_never_waits_for_a_running_download(tmp_path, monkeypatch):
+    # The disk-usage panel reads the file on its request path: a download
+    # thread holding the download lock must not hold that up, nor that
+    # read hold up downloads.
+    import threading
+
+    import zimi.library as lib
+
+    _in_process(tmp_path, monkeypatch, json.dumps({"pending": [A_LISTED_DOWNLOAD]}).encode())
+    found = []
+    with lib._download_lock:
+        reader = threading.Thread(target=lambda: found.append(lib._pending_download_filenames()), daemon=True)
+        reader.start()
+        reader.join(5)
+        assert found == [{LISTED}], "the read waited for the download lock"
+
+
+def test_a_save_that_lands_while_a_corrupt_file_is_read_is_not_set_aside(tmp_path, monkeypatch):
+    # Zimi reads the corrupt file, and before it sets the file aside a save
+    # writes a fresh one: the fresh one stays, and is what counts.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, CORRUPT["a pending entry that is not a record"])
+    real_load = json.load
+
+    class _SaveLandsMeanwhile:
+        def __getattr__(self, name):
+            return getattr(json, name)
+
+        @staticmethod
+        def load(f):
+            found = real_load(f)
+            assert lib._download_lock.acquire(timeout=2), "the read held the download lock"
+            try:
+                lib._download_queue.append({"id": "q1", "url": "https://download.kiwix.org/zim/b_2026-01.zim",
+                                            "filename": "b_2026-01.zim"})
+                lib._persist_pending_downloads()
+            finally:
+                lib._download_lock.release()
+            return found
+
+    monkeypatch.setattr(lib, "json", _SaveLandsMeanwhile())
+    monkeypatch.setattr(lib, "_download_queue", [])
+    assert [it["filename"] for it in lib._read_pending_downloads()] == ["b_2026-01.zim"]
+    assert not (data / "downloads.json.corrupt").exists()
+
+
+def test_each_reader_of_a_file_left_in_place_is_answered_at_once(tmp_path, monkeypatch, caplog):
+    # The startup sweep, the resume and the disk-usage panel each read it:
+    # once Zimi has left a corrupt file in place (it could not be set
+    # aside), every later read says "none" straight away, without a second
+    # warning.
+    import logging
+    import threading
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, CORRUPT["a pending entry that is not a record"])
+    (data / "downloads.json.corrupt").mkdir()
+    (data / "downloads.json.corrupt" / "in the way").write_bytes(b"")
+    found = []
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        for _ in range(3):
+            reader = threading.Thread(target=lambda: found.append(lib._read_pending_downloads()), daemon=True)
+            reader.start()
+            reader.join(5)
+    assert found == [[], [], []], "a read never came back"
+    assert len([r for r in caplog.records if "downloads.json" in r.getMessage()]) == 1

@@ -350,13 +350,16 @@ def _no_router_changes(request, monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_downloads_kept_from_another_test(monkeypatch):
     """Pending downloads a restart leaves for a later run are kept in memory and written with every save of the pending
-    list: one a test's resume kept must not turn up in the next test's file."""
+    list: one a test's resume kept must not turn up in the next test's file. Nor may a test's unreadable
+    downloads.json keep the next test's partials, or stop its saves."""
     try:
         from zimi import library
     except Exception:
         yield
         return
     monkeypatch.setattr(library, "_kept_pending", {})
+    monkeypatch.setattr(library, "_pending_list_unknown", False)
+    monkeypatch.setattr(library, "_pending_file_held", False)
     yield
 
 

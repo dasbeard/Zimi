@@ -13,6 +13,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -1330,6 +1331,15 @@ def _pending_downloads_path():
     return os.path.join(_srv.ZIMI_DATA_DIR, "downloads.json")
 
 
+# downloads.json could not be read this run (corrupt, or a passing error).
+# Zimi cannot tell which downloads it listed, so every partial counts as
+# wanted for the rest of the run, even after the file is set aside and a save
+# writes a fresh one.
+_pending_list_unknown = False
+# ... and the file is still where it was (it could not be read, or set
+# aside): no save writes over it this run, so what it lists is never lost.
+_pending_file_held = False
+
 # Pending downloads the last restart left for a later run (a peer not back
 # yet, or Zimi offline), by filename. Not running, so only this keeps them in
 # the file whenever it is saved. Callers hold _download_lock.
@@ -1350,6 +1360,9 @@ def _persist_pending_downloads():
 
 def _write_pending_downloads():
     from zimi import mirrorrank
+
+    if _pending_file_held:
+        return
 
     items = []
     here = set()
@@ -1499,37 +1512,116 @@ def _pending_download_filenames():
     return {it["filename"] for it in _read_pending_downloads() if it.get("filename")}
 
 
+def _text(value):
+    return isinstance(value, str)
+
+
+def _text_or_none(value):
+    return value is None or isinstance(value, str)
+
+
+def _size_or_none(value):
+    """A size in bytes (a real number, finite and not negative), or None."""
+    if value is None:
+        return True
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return value >= 0 and (isinstance(value, int) or math.isfinite(value))
+
+
+# Each field of a pending download that a restart reads, and the shapes Zimi
+# saves it in. A field may be missing; in any other shape the record is not
+# one Zimi saved. Two are left out, as a restart already reads any value of
+# them safely and counts one that makes no sense as none: how much of the
+# partial passed its piece checks ("verified_bytes": then it is checked from
+# the start) and the download's own probe results ("probed").
+_SAVED_FIELDS = {
+    "url": _text,
+    "filename": _text,
+    "source": _text,
+    "peer_name": _text,
+    "sha256": _text_or_none,
+    "mirror": _text_or_none,
+    "mirror_locked": lambda value: isinstance(value, bool),
+    "size_bytes": _size_or_none,
+}
+
+
+def _saved_as_zimi_saves(record):
+    """Whether `record` is a pending download in the shape Zimi saves one."""
+    return isinstance(record, dict) and all(
+        fits(record[key]) for key, fits in _SAVED_FIELDS.items() if key in record
+    )
+
+
 def _read_pending_downloads():
     """The pending-download records saved in downloads.json ([] with none).
 
-    Every reader of the file goes through here. A file that cannot be read
+    Every reader of the file goes through here. A file that cannot be parsed
     (not JSON, nested too deep, a number past what Python reads, the wrong
-    shape, not a file) is corrupt: it counts as none, with a warning, and
-    is set aside as downloads.json.corrupt (replacing an older one) before
-    anything writes over it, so its downloads can still be recovered by
-    hand.
+    shape, a field in a shape Zimi never saves, not a file) is corrupt: it
+    counts as none, with a warning, and is moved aside as
+    downloads.json.corrupt (replacing an older one) before anything writes
+    over it, so its downloads can still be recovered by hand. A file that
+    cannot be read just now (no permission, too many open files) counts as
+    none too, and is left as it is. Either way, every partial is kept for
+    the rest of the run (classify_partials), and a file left where it was is
+    never written over that run.
     """
+    global _pending_list_unknown, _pending_file_held
     path = _pending_downloads_path()
-    with _download_lock:  # no save lands between reading it and setting it aside
+    while not _pending_file_held:  # one held is already warned about, and still unread
+        # Read and parse without the download lock: the disk-usage request
+        # path comes here, and downloads must not wait for a disk read.
         try:
             with open(path, "rb") as f:
+                seen = os.fstat(f.fileno())
                 items = json.load(f)
             items = items.get("pending", []) if isinstance(items, dict) else None
-            if isinstance(items, list) and all(
-                isinstance(it, dict) and isinstance(it.get("filename", ""), str) for it in items
-            ):
+            if isinstance(items, list) and all(_saved_as_zimi_saves(it) for it in items):
                 return items
         except FileNotFoundError:
             return []
-        except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep to read
+        except IsADirectoryError:  # not a file at all
+            seen = _stat(path)
+        except OSError as e:
+            # Passing (no permission, too many open files): not corrupt, so
+            # it stays as it is, but what it lists is not known this time.
+            _pending_list_unknown = _pending_file_held = True
+            log.warning(
+                "downloads.json could not be read (%s): no downloads resume from it, and Zimi leaves it as it is",
+                type(e).__name__,
+            )
+            return []
+        except (ValueError, RecursionError):  # RecursionError: nested too deep to read
             pass
-        try:
-            os.replace(path, path + ".corrupt")
-            kept = "kept as downloads.json.corrupt"
-        except OSError:
-            kept = "and could not be kept"
+        with _download_lock:  # no save lands between this check and the move
+            if _pending_file_held or seen is None or _identity(_stat(path)) != _identity(seen):
+                continue  # a save replaced it meanwhile, or another reader set it aside: read again
+            _pending_list_unknown = True
+            try:
+                os.replace(path, path + ".corrupt")
+                kept = "kept as downloads.json.corrupt"
+            except OSError:
+                _pending_file_held = True
+                kept = "and it could not be set aside, so Zimi leaves it as it is"
         log.warning("downloads.json is corrupt: no downloads resume from it, %s", kept)
         return []
+    return []
+
+
+def _stat(path):
+    """What os.stat says of `path`, or None when there is nothing there."""
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _identity(stat):
+    """Which file `stat` (what os.stat said, or None) describes: a save
+    replaces the file with a new one, so this changes with every save."""
+    return stat and (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
 def classify_partials():
@@ -1556,6 +1648,7 @@ def classify_partials():
         }
         wanted |= {q["filename"] for q in _download_queue if q.get("filename")}
     wanted |= _pending_download_filenames()
+    keep_all = _pending_list_unknown  # it may have listed any of them
 
     protected, orphaned = [], []
     try:
@@ -1574,7 +1667,7 @@ def classify_partials():
             continue
         info = {"filename": f, "size_bytes": size, "age_hours": round(age_hours, 1)}
         base = f[: -len(".tmp")]  # "<name>.zim.tmp" → "<name>.zim"
-        if base in wanted:
+        if keep_all or base in wanted:
             protected.append(info)
         else:
             orphaned.append(info)
