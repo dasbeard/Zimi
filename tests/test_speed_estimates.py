@@ -893,10 +893,12 @@ def test_a_malformed_saved_probe_result_counts_as_none(download_mirrors, monkeyp
 
 
 @pytest.mark.parametrize("probed", ["fast", [1, 2], None, 7, {"": []}], ids=repr)
-def test_saved_probe_results_that_are_not_a_mapping_count_as_none(download_mirrors, monkeypatch, tmp_path, probed):
+def test_saved_probe_results_that_are_not_a_mapping_of_probe_results_count_as_none(
+    download_mirrors, monkeypatch, tmp_path, probed
+):
     mirrors = download_mirrors(countries=("us", "nl"))
     _restart_with(monkeypatch, tmp_path, None)
-    row = _finish(restart_with_partial(mirrors, mirrors.body[:PIECE], probed=probed))
+    _finish(restart_with_partial(mirrors, mirrors.body[:PIECE], probed=probed))
     assert _probed(mirrors) == mirrors.mirrors
 
 

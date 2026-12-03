@@ -86,19 +86,13 @@ def _read_estimates(path):
     try:
         with open(path, encoding="utf-8") as f:
             saved = json.load(f).get("estimates")
-        entries = saved.items()
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, AttributeError, RecursionError) as e:
         # RecursionError: nested too deep for json (a hostile file)
         log.debug("speed estimates in %s unreadable: %s", path, e)
         return {}
-    estimates = {}
-    for host, entry in entries:
-        estimate = _estimate(entry)
-        if estimate:
-            estimates[host] = estimate
-    return estimates
+    return _estimates_from(saved)
 
 
 def _estimate(entry):
@@ -127,9 +121,9 @@ def _number(value):
     return value if math.isfinite(value) else None
 
 
-def saved_probe_results(probed, mirrors=None):
+def probe_results_to_save(probed, mirrors=None):
     """What a pending download saves of its own probe results ({url:
-    Estimate}), for probe_results to read back after a restart: the fresh
+    Estimate}), for probe_results_from_saved to read back after a restart: the fresh
     ones, of its download mirrors `mirrors` (None: not known yet, so any)."""
     # A copy: a probe changes `probed` without the downloads lock the save holds.
     saved, now = {}, _now()
@@ -144,16 +138,23 @@ def saved_probe_results(probed, mirrors=None):
     return saved
 
 
-def probe_results(saved):
+def probe_results_from_saved(saved):
     """{url: Estimate} from what a pending download saved of its own probe
     results; anything in it that makes no sense counts as none."""
+    return _estimates_from(saved)
+
+
+def _estimates_from(saved):
+    """{key: Estimate} from saved {key: {"bps": ..., "measured_at": ...}};
+    an entry that makes no sense is left out, and anything but a mapping
+    counts as none."""
     if not isinstance(saved, dict):
         return {}
     found = {}
-    for url, entry in saved.items():
+    for key, entry in saved.items():
         estimate = _estimate(entry)
         if estimate:
-            found[url] = estimate
+            found[key] = estimate
     return found
 
 
@@ -192,7 +193,7 @@ def _save_while_unsaved():
 def save_now():
     """Write the estimates if they changed, after a write already under way
     (briefly); whether anything was written. Quit calls it once the open
-    stints have ended (library._end_stints_at_exit)."""
+    stints have ended (library.save_measurements_now)."""
     global _unsaved
     with _estimates_lock:
         if not _unsaved:

@@ -1379,7 +1379,7 @@ def _write_pending_downloads():
                 # What its own mirror probes measured: after a restart it
                 # still goes by them while they are fresh. Only those of
                 # the download mirrors its .meta4 lists, once it has read it.
-                "probed": mirrorrank.saved_probe_results(
+                "probed": mirrorrank.probe_results_to_save(
                     dl.get("_probed"), dl.get("mirrors") if dl.get("_metalink") else None
                 ),
             }
@@ -4237,10 +4237,10 @@ class _Stint:
         mirrorrank.record(self.url, self.bytes / reading, mirrorrank.BLEND_WEIGHT / self.readers)
 
 
-def _end_stints_at_exit():
+def save_measurements_now():
     """Quit: what the running downloads have read so far still measures
-    their download mirrors, and is saved (the only save at exit: the stints
-    end first)."""
+    their download mirrors, and the speed estimates are saved (the only
+    save of them at exit: the stints end first)."""
     from zimi import mirrorrank
 
     with _stints_lock:
@@ -4250,15 +4250,15 @@ def _end_stints_at_exit():
     mirrorrank.save_now()
 
 
-atexit.register(_end_stints_at_exit)
+atexit.register(save_measurements_now)
 
 
 def save_before_exit():
     """What leaving saves (the exit hooks: note_exiting's save of the pending
-    downloads, then _end_stints_at_exit), for an exit that runs no exit
+    downloads, then save_measurements_now), for an exit that runs no exit
     hooks: the desktop app's restart."""
     _save_verified_at_exit()
-    _end_stints_at_exit()
+    save_measurements_now()
 
 
 def _cut_for_a_move(tmp_dest, check):
@@ -5305,7 +5305,7 @@ def _start_download(
     restart, tried first if its .meta4 still lists it, and whether it is
     locked.
     `probed`: what its own mirror probes measured before a restart, as
-    saved (mirrorrank.saved_probe_results).
+    saved (mirrorrank.probe_results_to_save).
     """
     refused = _offline_refusal()
     if refused:
@@ -5353,7 +5353,7 @@ def _start_download(
         extra["mirror_locked"] = mirror_locked is True
     from zimi import mirrorrank
 
-    probe_results = mirrorrank.probe_results(probed)
+    probe_results = mirrorrank.probe_results_from_saved(probed)
     if probe_results:
         extra["_probed"] = probe_results
     # A download that is a renamed ZIM's successor replaces the old file.
