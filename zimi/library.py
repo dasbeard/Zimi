@@ -1376,7 +1376,10 @@ def _write_pending_downloads():
                 # The .meta4 URL re-resolves fresh mirrors on resume
                 "url": dl.get("_meta4") or dl["url"],
                 "filename": dl["filename"],
-                "size_bytes": dl.get("size_bytes"),
+                # Only a size the next start reads back: one asked for in
+                # another shape counts as unknown rather than make the
+                # whole file corrupt.
+                "size_bytes": _size_or_unknown(dl.get("size_bytes")),
                 "source": dl.get("_source", ""),
                 "peer_name": dl.get("peer_name", ""),
                 # A download that names its file's checksum keeps it across a restart, so the resumed file is
@@ -1527,6 +1530,12 @@ def _size_or_none(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
     return value >= 0 and (isinstance(value, int) or math.isfinite(value))
+
+
+def _size_or_unknown(value):
+    """`value` when it is a size in bytes Zimi saves (_size_or_none), else
+    None: a size it cannot vouch for counts as unknown."""
+    return value if _size_or_none(value) else None
 
 
 # Each field of a pending download that a restart reads, and the shapes Zimi
@@ -5497,10 +5506,12 @@ def _start_peer_download(peer_name, filename, size_bytes=None, actor=None):
         return None, "Peer host not on LAN"
 
     # Prefer the size the peer advertises (queue ordering + truncation check).
+    # The peer's list is not Zimi's to vouch for: a size that is not a size
+    # in bytes counts as unknown.
     if size_bytes is None:
         for z in _disc.fetch_peer_list(peer_name) or []:
             if z.get("file") == filename:
-                size_bytes = z.get("size_bytes")
+                size_bytes = _size_or_unknown(z.get("size_bytes"))
                 break
 
     url = f"http://{host}:{int(port)}/dl/{quote(filename)}"

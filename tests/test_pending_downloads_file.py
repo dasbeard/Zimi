@@ -397,3 +397,79 @@ def test_each_reader_of_a_file_left_in_place_is_answered_at_once(tmp_path, monke
             reader.join(5)
     assert found == [[], [], []], "a read never came back"
     assert len([r for r in caplog.records if "downloads.json" in r.getMessage()]) == 1
+
+
+def _held_for_the_download_window(monkeypatch):
+    """Downloads started now wait in the queue for a download window two
+    hours away, so they are pending (and saved) without connecting anywhere,
+    in a queue of this test's own."""
+    import zimi.library as lib
+
+    now = lib._now_local_minutes()
+    start, end = (now + 120) % 1440, (now + 180) % 1440
+    monkeypatch.setenv("ZIMI_DL_WINDOW", "%02d:%02d-%02d:%02d" % (start // 60, start % 60, end // 60, end % 60))
+    monkeypatch.setattr(lib, "_active_downloads", {})
+    monkeypatch.setattr(lib, "_download_queue", [])
+
+
+# Sizes a LAN peer may advertise for a file that are not a size in bytes.
+NOT_A_SIZE = {
+    "text": "big",
+    "true": True,
+    "negative": -1,
+    "past what a float holds": float("inf"),  # what a peer's 1e400 reads as
+    "a list": [1],
+}
+
+
+def _peer_download_saved(tmp_path, monkeypatch, advertised):
+    """Start a download of a file a LAN peer advertises at size `advertised`,
+    save the pending downloads, and read them back as the next start does:
+    (what it read, what is in the data directory)."""
+    import zimi.library as lib
+    from zimi import p2p_discovery
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": []}).encode())
+    _held_for_the_download_window(monkeypatch)
+    monkeypatch.setattr(p2p_discovery, "is_share_enabled", lambda: True)
+    monkeypatch.setattr(p2p_discovery, "get_peers", lambda: [{"name": "lan-peer", "host": "192.0.2.149", "port": 8899}])
+    monkeypatch.setattr(
+        p2p_discovery, "fetch_peer_list", lambda peer: [{"file": "peer_2026-01.zim", "size_bytes": advertised}]
+    )
+    dl_id, err = lib._start_peer_download("lan-peer", "peer_2026-01.zim")
+    assert dl_id and err is None
+    lib._save_pending_downloads()
+    return lib._read_pending_downloads(), sorted(os.listdir(data))
+
+
+@pytest.mark.parametrize("advertised", list(NOT_A_SIZE.values()), ids=list(NOT_A_SIZE))
+def test_a_peer_advertising_a_size_that_is_not_one_leaves_the_pending_downloads_readable(
+    tmp_path, monkeypatch, advertised
+):
+    # A LAN peer's file list is not Zimi's to vouch for: a size in it that is
+    # not a size in bytes counts as unknown, so the download still starts and
+    # the next start still reads (and resumes) every pending download.
+    saved, in_data = _peer_download_saved(tmp_path, monkeypatch, advertised)
+    assert in_data == ["downloads.json"], "the saved file was set aside as corrupt"
+    assert [(it["filename"], it["source"], it["size_bytes"]) for it in saved] == [("peer_2026-01.zim", "peer", None)]
+
+
+def test_the_size_a_peer_advertises_is_kept_across_a_restart(tmp_path, monkeypatch):
+    # The resumed download still orders the queue and checks disk space by it.
+    saved, _ = _peer_download_saved(tmp_path, monkeypatch, 12345)
+    assert [(it["filename"], it["size_bytes"]) for it in saved] == [("peer_2026-01.zim", 12345)]
+
+
+def test_a_size_asked_for_that_is_not_one_is_never_saved(tmp_path, monkeypatch):
+    # Whatever size a download was asked for with (/manage/download takes one
+    # from the request), what Zimi saves is one its next start reads back.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": []}).encode())
+    _held_for_the_download_window(monkeypatch)
+    dl_id, err = lib._start_download("https://download.kiwix.org/zim/a_2026-01.zim", size_bytes=True)
+    assert dl_id and err is None
+    lib._save_pending_downloads()
+    saved = lib._read_pending_downloads()
+    assert sorted(os.listdir(data)) == ["downloads.json"], "the saved file was set aside as corrupt"
+    assert [(it["filename"], it["size_bytes"]) for it in saved] == [("a_2026-01.zim", None)]
