@@ -4199,14 +4199,15 @@ class _Stint:
 
 def _end_stints_at_exit():
     """Quit: what the running downloads have read so far still measures
-    their download mirrors, and is saved."""
+    their download mirrors, and is saved (the only save at exit: the stints
+    end first)."""
     from zimi import mirrorrank
 
     with _stints_lock:
         stints = list(_open_stints)
     for stint in stints:
         stint.end()
-    mirrorrank.save_at_exit()
+    mirrorrank.save_now()
 
 
 atexit.register(_end_stints_at_exit)

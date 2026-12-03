@@ -7,7 +7,6 @@ download mirror with no fresh estimate, and the download starts on the
 fastest. Kiwix's own order (by country) is the fallback.
 """
 
-import atexit
 import json
 import logging
 import math
@@ -128,15 +127,17 @@ def _save_while_unsaved():
     global _saver
     while True:
         time.sleep(SAVE_DELAY_SECONDS)
-        if not _save_now():
+        if not save_now():
             with _estimates_lock:
                 if not _unsaved:
                     _saver = None
                     return
 
 
-def _save_now():
-    """Write the estimates if they changed; whether anything was written."""
+def save_now():
+    """Write the estimates if they changed, after a write already under way
+    (briefly); whether anything was written. Quit calls it once the open
+    stints have ended (library._end_stints_at_exit)."""
     global _unsaved
     with _estimates_lock:
         if not _unsaved:
@@ -162,15 +163,6 @@ def _write(estimates, path):
         )
     finally:
         _write_lock.release()
-
-
-def save_at_exit():
-    """Quit: write what the last moments measured, after a write already
-    under way (briefly)."""
-    _save_now()
-
-
-atexit.register(save_at_exit)
 
 
 def fresh_estimates(urls, probed=None):
