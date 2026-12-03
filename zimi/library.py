@@ -4177,9 +4177,9 @@ class _Stint:
         """Whether it has run long enough to measure and begin another."""
         return time.monotonic() - self.started >= STINT_MAX_SECONDS
 
-    def end(self, paused=0.0):
-        """The stint is over (`paused`: the seconds of it a pause took up);
-        a long enough one blends into its download mirror's speed estimate."""
+    def end(self):
+        """The stint is over; a long enough one blends into its download
+        mirror's speed estimate."""
         from zimi import mirrorrank
 
         with _stints_lock:
@@ -4188,7 +4188,7 @@ class _Stint:
             self.over = True
             _open_stints.discard(self)
         _reading_now.discard(self.dl_id)
-        took = time.monotonic() - self.started - paused
+        took = time.monotonic() - self.started
         reading = took - self.capped
         if not self.counts or reading < STINT_MIN_SECONDS or self.bytes < self.piece:
             return
@@ -4358,15 +4358,14 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 # user can pause some active downloads to give bandwidth to
                 # another.
                 if dl.get("paused"):
-                    _reading_now.discard(dl.get("id"))  # it is not reading
+                    # A pause ends a stint (it is not reading), so the time it
+                    # takes counts for nothing, even when Quit comes first.
+                    stint.end()
                     if check:
                         _save_pending_downloads()  # a pause may be the last of this run
-                pause_began = time.monotonic()
-                if _wait_while_paused(dl):
-                    # A pause ends a stint; the time it took counts for nothing.
+                    _wait_while_paused(dl)
                     # What arrived during it comes at once and measures
                     # nothing: the next stint starts once that is read.
-                    stint.end(paused=time.monotonic() - pause_began)
                     stint = _Stint(dl, url, measures=False)
                     after_pause, since_pause = True, 0
                     if can_resume and sock is not None:
@@ -4376,7 +4375,6 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                         # once and proves nothing.
                         rcvbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
                         survived_bytes = max(PAUSE_SURVIVED_BYTES, PAUSE_SURVIVED_BUFFERS * rcvbuf)
-                _reading_now.add(dl.get("id"))  # reading again, if a pause came and went
                 if dl.get("cancelled"):
                     break
                 if dl.get("_move_to"):
@@ -4984,6 +4982,7 @@ def _rank_download_mirrors(dl, asked=False):
                 bytes_left=None if size is None else _bytes_left(dl["dest"], size),
                 stop=stop,
                 asked=asked,
+                probed=dl.setdefault("_probed", {}),  # in memory only, for its rows
             )
         finally:
             dl["probing"] = False
@@ -5438,7 +5437,8 @@ def _shown_mirror(dl):
 def _mirror_rows(dl):
     """The download's mirrors as the downloads status reports them: each
     download mirror, its country, whether it is the one in use
-    (`_shown_mirror`), and its fresh speed estimate, if it has one."""
+    (`_shown_mirror`), and its speed: what this download's own probe
+    measured, while fresh, else its fresh speed estimate, if it has one."""
     current = _shown_mirror(dl)
     failed = dl.get("_mirror_failed", ())
     dropped = dl.get("_mirror_dropped", ())
@@ -5446,7 +5446,7 @@ def _mirror_rows(dl):
     country = {m.url: m.country for m in metalink.mirrors} if metalink else {}
     from zimi import mirrorrank
 
-    measured = mirrorrank.fresh_estimates(dl.get("mirrors", ()))
+    measured = mirrorrank.fresh_estimates(dl.get("mirrors", ()), dl.get("_probed"))
     return [
         {
             "url": url,

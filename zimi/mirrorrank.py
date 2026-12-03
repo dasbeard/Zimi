@@ -69,12 +69,16 @@ def _speed_estimates_path():
 def load_estimates():
     """Read the speed estimates for this data directory, once. Called from a
     download's own thread, never from a request."""
-    global _estimates, _estimates_path
+    global _estimates, _estimates_path, _unsaved
     path = _speed_estimates_path()
     with _estimates_lock:
         if _estimates_path == path:
             return
-        _estimates, _estimates_path = _read_estimates(path), path
+        # What was measured for the last data directory is saved there, never here.
+        left = (_estimates, _estimates_path) if _unsaved else None
+        _estimates, _estimates_path, _unsaved = _read_estimates(path), path, False
+    if left:
+        _write(*left)
 
 
 def _read_estimates(path):
@@ -134,17 +138,22 @@ def _save_while_unsaved():
 def _save_now():
     """Write the estimates if they changed; whether anything was written."""
     global _unsaved
-    from zimi import server as srv
-
     with _estimates_lock:
         if not _unsaved:
             return False
         _unsaved = False
         estimates, path = _estimates, _estimates_path
-    # The newer estimates are written after an older write under way.
+    _write(estimates, path)
+    return True
+
+
+def _write(estimates, path):
+    """Write `estimates` to `path`, after a write already under way (briefly)."""
+    from zimi import server as srv
+
     if not _write_lock.acquire(timeout=WRITE_WAIT_SECONDS):
         log.debug("speed estimates not saved: a write took too long")
-        return True
+        return
     try:
         # Logs, rather than raises, when it cannot write (the data directory gone).
         srv._atomic_write_json(
@@ -153,7 +162,6 @@ def _save_now():
         )
     finally:
         _write_lock.release()
-    return True
 
 
 def save_at_exit():
@@ -165,13 +173,15 @@ def save_at_exit():
 atexit.register(save_at_exit)
 
 
-def fresh_estimates(urls):
+def fresh_estimates(urls, probed=None):
     """{url: Estimate} for each of `urls` with a fresh speed estimate, from
-    memory only (no disk read: the downloads status calls this)."""
-    estimates, now = _estimates, _now()
+    memory only (no disk read: the downloads status calls this).
+    `probed`: {url: Estimate} a download's own probes measured; while fresh,
+    each is shown in place of the saved estimate it only partly moved."""
+    estimates, now, probed = _estimates, _now(), probed or {}
     found = {}
     for url in urls:
-        estimate = _fresh(estimates.get(_key(url)), now)
+        estimate = _fresh(probed.get(url), now) or _fresh(estimates.get(_key(url)), now)
         if estimate:
             found[url] = estimate
     return found
@@ -208,7 +218,7 @@ def record(url, bps, weight=BLEND_WEIGHT):
 # ── ranking ──
 
 
-def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
+def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None):
     """`urls` (download mirrors in Kiwix's order), fastest first.
 
     The ranking is by speed estimate. Only the download mirrors with no
@@ -221,7 +231,8 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
     unknown amount) left to fetch, or with ZIMI_OFFLINE set.
     `bytes_left` is what the download still has to fetch (None: unknown).
     `stop()` turning true (the download was cancelled or paused) ends the
-    wait at once; already true, nothing is probed.
+    wait at once; already true, nothing is probed. `probed` (a dict) gets
+    an Estimate for each download mirror this probe timed.
     """
     from zimi import p2p
 
@@ -244,6 +255,8 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
             for url, bps in found.items():
                 # Probed at once, they shared the line: each counts for less.
                 record(url, bps, BLEND_WEIGHT / len(unknown))
+                if probed is not None:
+                    probed[url] = Estimate(bps, _now())
             if asked:
                 first = sorted(found, key=lambda u: -found[u])
         known = fresh_estimates(urls)

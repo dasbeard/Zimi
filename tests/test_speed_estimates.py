@@ -136,14 +136,15 @@ def test_a_probe_of_three_download_mirrors_at_once_moves_each_estimate_a_sixth_o
     assert wait_for(
         lambda: all(_speeds(download_status(dl_id))[h] < before[h] for h in answered), timeout=15
     ), "the probe never measured them again"
-    after = _speeds(download_status(dl_id))
+    # The rows show the probe's speeds; the saved estimates moved only so far.
+    after = {m.host: mirrorrank.fresh_estimates([m.url])[m.url].bps for m in mirrors.mirrors}
     for host in answered:
         old = before[host]
         # Probed three at once, each shared the line: weight 0.5 / 3. Five
         # sixths of the old estimate, plus a sixth of a measurement under 73 KB/s.
         assert old * 5 / 6 <= after[host] <= old * 5 / 6 + slow_most / 6 + 1, (host, old, after[host])
     if refused:
-        assert after[fr.host] == before[fr.host]
+        assert round(after[fr.host]) == before[fr.host]  # the rows round
 
 
 def test_fastest_goes_by_its_own_probe_not_an_old_high_estimate(download_mirrors, monkeypatch, tmp_path):
@@ -170,9 +171,20 @@ def test_fastest_goes_by_its_own_probe_not_an_old_high_estimate(download_mirrors
     )
     row = download_status(dl_id)
     assert [r["host"] for r in row["mirrors"]] == [nl.host, us.host, fr.host]
+    # The rows show what this probe measured, so they agree with the order:
+    # us at its probe's speed (330 KB/s or so), not its old 50 MB/s.
+    assert _speeds(row)[us.host] < 1024 * 1024, _speeds(row)
+    assert _speeds(row)[nl.host] > _speeds(row)[us.host] > _speeds(row)[fr.host], _speeds(row)
+    us_row = next(r for r in row["mirrors"] if r["host"] == us.host)
+    assert time.time() - 60 < us_row["measured_at"] <= time.time(), us_row
     # The probe still blends into the saved estimates, a sixth of the way.
-    assert high * 5 / 6 <= _speeds(row)[us.host] < high, _speeds(row)
+    saved = mirrorrank.fresh_estimates([us.url])[us.url].bps
+    assert high * 5 / 6 <= saved < high, saved
     _finish(dl_id)
+    # After 24 h, what the probe measured is as old as an estimate: not shown.
+    later = time.time() + 24 * 3600 + 5
+    monkeypatch.setattr(mirrorrank, "_now", lambda: later)
+    assert all(r["speed_bps"] is None for r in download_status(dl_id)["mirrors"]), download_status(dl_id)
 
 
 # ── freshness ──
@@ -259,6 +271,29 @@ def _saved_estimates():
 
     path = os.path.join(srv.ZIMI_DATA_DIR, "mirror_speeds.json")
     return open(path, "rb").read() if os.path.exists(path) else None
+
+
+def test_estimates_measured_before_the_data_directory_changes_are_saved_there_not_in_the_new_one(
+    monkeypatch, tmp_path
+):
+    import json
+    import time
+
+    import zimi.server as srv
+
+    monkeypatch.setattr(mirrorrank, "SAVE_DELAY_SECONDS", 0.3)
+    before, after = tmp_path / "before", tmp_path / "after"
+    before.mkdir()
+    after.mkdir()
+    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(before))
+    mirrorrank.record("https://mirror.example:8443/x.zim", 5e6)  # saved in a moment
+    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(after))
+    mirrorrank.load_estimates()  # before that moment
+    assert wait_for(lambda: (before / "mirror_speeds.json").exists(), timeout=3), "lost, not saved"
+    saved = json.loads((before / "mirror_speeds.json").read_text(encoding="utf-8"))
+    assert saved["estimates"]["mirror.example:8443"]["bps"] == 5e6
+    time.sleep(3 * mirrorrank.SAVE_DELAY_SECONDS)  # past when it was due
+    assert not (after / "mirror_speeds.json").exists(), (after / "mirror_speeds.json").read_text(encoding="utf-8")
 
 
 def test_estimates_survive_a_restart(download_mirrors, monkeypatch, tmp_path):
@@ -385,20 +420,23 @@ def test_what_arrived_during_a_pause_does_not_count_as_reading(download_mirrors,
 
     # Short enough that the read of the pause's bytes would count if it measured.
     monkeypatch.setattr(lib, "STINT_MIN_SECONDS", 0.3)
-    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 1024 * 1024)  # more than a pause buffers here
+    # More than the download mirror can send in twice the pause, so more than
+    # arrives meanwhile however much the system buffers; more than the rest
+    # of the file, too: only what came before the pause measures.
+    monkeypatch.setattr(lib, "PAUSE_SURVIVED_BYTES", 4 * 1024 * 1024)
     monkeypatch.setattr(lib, "PAUSE_SURVIVED_BUFFERS", 0)
     mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=40))  # 2.5 MB
     (us,) = mirrors.mirrors
     us.chunk_delay = 0.02  # at most 16 KiB per 0.02 s: 800 KiB/s
     dl_id = _start(mirrors)
-    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 640 * 1024), "never got going"
     manage_post("/manage/pause", id=dl_id)
-    time.sleep(2)  # about 640 KiB arrives meanwhile, on loopback
+    time.sleep(2)  # up to 1.6 MiB arrives meanwhile, as much as the system buffers
     manage_post("/manage/resume", id=dl_id)
     row = _finish(dl_id)
-    # What came before the pause and after the first MiB since, each at the
-    # download mirror's speed. Counted, the read of the pause's 640 KiB (at
-    # once, then 384 KiB at 800 KiB/s) puts the estimate over 1000 KiB/s.
+    # What came before the pause, at the download mirror's speed. Counted,
+    # the read of the pause's bytes at once (640 KiB here on macOS) puts the
+    # estimate over 800 KiB/s.
     assert _speeds(row)[us.host] and 400 * 1024 < _speeds(row)[us.host] < 800 * 1024, _speeds(row)
 
 
@@ -555,12 +593,19 @@ deadline = time.time() + 15
 while lib._active_downloads[dl_id].get("downloaded_bytes", 0) < 2 * PIECE and time.time() < deadline:
     time.sleep(0.05)
 assert not lib._active_downloads[dl_id].get("done")
+pause = float(sys.argv[3])
+if pause:
+    with srv._download_lock:  # as the Pause button does
+        lib._active_downloads[dl_id]["paused"] = True
+    time.sleep(pause)
 print(us.host, flush=True)
-sys.exit(0)  # Quit, mid-download
+sys.exit(0)  # Quit, mid-download (or while paused)
 """
 
 
-def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path):
+@pytest.mark.parametrize("pause", [0, 8], ids=["reading", "paused"])
+def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path, pause):
+    # Quit while it reads, or while it is paused: the time paused is not reading.
     import json
     import subprocess
 
@@ -568,7 +613,7 @@ def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path
     work = tmp_path / "quit"
     work.mkdir()
     done = subprocess.run(
-        [sys.executable, "-c", _QUIT_MID_DOWNLOAD, tests, str(work)],
+        [sys.executable, "-c", _QUIT_MID_DOWNLOAD, tests, str(work), str(pause)],
         capture_output=True, text=True, timeout=60,
         env={**os.environ, "PYTHONPATH": os.pathsep.join([os.path.dirname(tests), os.environ.get("PYTHONPATH", "")])},
     )
@@ -577,8 +622,9 @@ def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path
     path = work / "data" / "mirror_speeds.json"
     assert path.exists(), "nothing was saved"
     bps = json.loads(path.read_text(encoding="utf-8"))["estimates"][host]["bps"]
-    # 16 KiB per 0.2 s, the first with no wait: under 100 KB/s for what it read.
-    assert 20 * 1024 < bps < 100 * 1024, bps
+    # 16 KiB per 0.2 s, the first with no wait: about 80 KB/s for what it
+    # read. Counting 8 s paused, under 20 KB/s.
+    assert 40 * 1024 < bps < 100 * 1024, bps
 
 
 def test_a_download_paused_across_a_restart_shows_the_saved_estimates(download_mirrors, monkeypatch, tmp_path):
@@ -615,6 +661,7 @@ def test_a_paused_download_does_not_count_as_sharing_the_line(
 
     first = download_mirrors(countries=("us",))
     second = download_mirrors(same_mirrors_as=first, filename="secondfile_2026-01.zim")
+    first.set_meta4(piece=8 * PIECE)  # one piece, more than the paused one reads: it measures nothing
     (us,) = first.mirrors
     us.chunk_delay = SLOW
     known = 10 * 1024 * 1024
@@ -627,8 +674,8 @@ def test_a_paused_download_does_not_count_as_sharing_the_line(
     manage_post("/manage/pause", id=paused)
     assert wait_for(lambda: paused not in lib._reading_now), "it never saw the pause"
     row = _finish(_start(second))
-    # The paused one's first moments came before, at most 0.4 s and under a
-    # piece: not a measurement. The second's blends in at half weight alone.
+    # The paused one read less than a piece: not a measurement. The
+    # second's blends in at half weight alone.
     assert known * 0.5 <= _speeds(row)[us.host] <= known * 0.5 + 0.5 * 330 * 1024, _speeds(row)
 
 
