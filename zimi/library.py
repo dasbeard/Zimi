@@ -4010,12 +4010,9 @@ DOWNLOAD_READ_BYTES = 65536  # asked of the connection at a time
 
 
 def _wait_while_paused(dl):
-    """Hold while `dl` is paused (and not cancelled); whether it held at all."""
-    held = False
+    """Hold while `dl` is paused (and not cancelled)."""
     while dl.get("paused") and not dl.get("cancelled"):
-        held = True
         time.sleep(0.2)
-    return held
 
 
 def _wait_unless_cancelled(dl, seconds):
