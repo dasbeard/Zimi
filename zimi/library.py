@@ -1340,7 +1340,15 @@ def _persist_pending_downloads():
     """Snapshot every not-yet-finished download so a restart can resume
     them (queue and active slots are otherwise memory-only), and the ones
     the last restart left for a later run. Callers hold _download_lock; the
-    write is atomic and tiny."""
+    write is atomic and tiny. It never raises: the file is only what a
+    restart goes by, so a save that fails never fails a download."""
+    try:
+        _write_pending_downloads()
+    except Exception as e:
+        log.warning("pending downloads not saved (%s)", type(e).__name__)
+
+
+def _write_pending_downloads():
     from zimi import mirrorrank
 
     items = []
@@ -1369,8 +1377,11 @@ def _persist_pending_downloads():
                 "mirror": dl.get("_hand_picked"),
                 "mirror_locked": bool(dl.get("mirror_locked")),
                 # What its own mirror probes measured: after a restart it
-                # still goes by them while they are fresh.
-                "probed": mirrorrank.saved_probe_results(dl.get("_probed")),
+                # still goes by them while they are fresh. Only those of
+                # the download mirrors its .meta4 lists, once it has read it.
+                "probed": mirrorrank.saved_probe_results(
+                    dl.get("_probed"), dl.get("mirrors") if dl.get("_metalink") else None
+                ),
             }
         )
     for filename in list(_kept_pending):
@@ -1395,12 +1406,7 @@ def resume_pending_downloads():
     peer / import), so trust checks re-run and .zim.tmp partials resume
     via the normal range machinery. Returns how many were resubmitted.
     """
-    path = _pending_downloads_path()
-    try:
-        with open(path, encoding="utf-8") as f:
-            items = json.load(f).get("pending", [])
-    except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep to read
-        return 0
+    items = _read_pending_downloads()
 
     # The manifest is NOT deleted up front: a crash during the resume
     # window must not lose every pending transfer. The single rewrite at
@@ -1490,15 +1496,40 @@ def resume_pending_downloads():
 def _pending_download_filenames():
     """Filenames recorded in downloads.json — these resume on next start, so
     their partials are still wanted even before the resume actually fires."""
-    try:
-        with open(_pending_downloads_path(), encoding="utf-8") as f:
-            return {
-                it.get("filename")
-                for it in json.load(f).get("pending", [])
-                if it.get("filename")
-            }
-    except (OSError, ValueError):
-        return set()
+    return {it["filename"] for it in _read_pending_downloads() if it.get("filename")}
+
+
+def _read_pending_downloads():
+    """The pending-download records saved in downloads.json ([] with none).
+
+    Every reader of the file goes through here. A file that cannot be read
+    (not JSON, nested too deep, a number past what Python reads, the wrong
+    shape, not a file) is corrupt: it counts as none, with a warning, and
+    is set aside as downloads.json.corrupt (replacing an older one) before
+    anything writes over it, so its downloads can still be recovered by
+    hand.
+    """
+    path = _pending_downloads_path()
+    with _download_lock:  # no save lands between reading it and setting it aside
+        try:
+            with open(path, "rb") as f:
+                items = json.load(f)
+            items = items.get("pending", []) if isinstance(items, dict) else None
+            if isinstance(items, list) and all(
+                isinstance(it, dict) and isinstance(it.get("filename", ""), str) for it in items
+            ):
+                return items
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, RecursionError):  # RecursionError: nested too deep to read
+            pass
+        try:
+            os.replace(path, path + ".corrupt")
+            kept = "kept as downloads.json.corrupt"
+        except OSError:
+            kept = "and could not be kept"
+        log.warning("downloads.json is corrupt: no downloads resume from it, %s", kept)
+        return []
 
 
 def classify_partials():
@@ -3140,6 +3171,12 @@ _exiting = False
 def note_exiting():
     global _exiting
     _exiting = True
+    _save_verified_at_exit()
+
+
+def _save_verified_at_exit():
+    """Leaving: save the pending downloads with how far each one's piece
+    checks got."""
     # How far each download's piece checks got is saved now and then, not
     # after every piece; leaving saves the latest. Only then: with nothing
     # running, the file may hold downloads a restart has yet to resume. A
@@ -4214,6 +4251,14 @@ def _end_stints_at_exit():
 
 
 atexit.register(_end_stints_at_exit)
+
+
+def save_before_exit():
+    """What leaving saves (the exit hooks: note_exiting's save of the pending
+    downloads, then _end_stints_at_exit), for an exit that runs no exit
+    hooks: the desktop app's restart."""
+    _save_verified_at_exit()
+    _end_stints_at_exit()
 
 
 def _cut_for_a_move(tmp_dest, check):

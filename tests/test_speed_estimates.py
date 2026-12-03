@@ -370,10 +370,18 @@ def _for_each(mirrors, entry):
         lambda mirrors: _for_each(mirrors, {"bps": 5e6, "measured_at": "today"}),
         lambda mirrors: _for_each(mirrors, {"bps": float("inf"), "measured_at": __import__("time").time()}),
         lambda mirrors: _for_each(mirrors, {"bps": 5e6, "measured_at": float("inf")}),
+        lambda mirrors: _for_each(mirrors, {"bps": "1e6", "measured_at": __import__("time").time()}),
+        lambda mirrors: _for_each(mirrors, {"bps": True, "measured_at": __import__("time").time()}),
+        lambda mirrors: _for_each(mirrors, {"bps": False, "measured_at": __import__("time").time()}),
+        lambda mirrors: _for_each(mirrors, {"bps": 5e6, "measured_at": str(__import__("time").time())}),
+        lambda mirrors: _for_each(mirrors, {"bps": 5e6, "measured_at": True}),
+        lambda mirrors: _for_each(mirrors, {"bps": 5e6, "measured_at": False}),
     ],
     ids=[
         "missing", "corrupt", "a list", "bad estimates", "a bad entry", "a bad speed",
         "a negative speed", "a bad date", "an endless speed", "fresh forever",
+        "a speed in a string", "a speed of true", "a speed of false",
+        "a date in a string", "a date of true", "a date of false",
     ],
 )
 def test_a_missing_or_corrupt_file_counts_as_no_estimates(download_mirrors, monkeypatch, tmp_path, saved):
@@ -698,6 +706,11 @@ def test_the_desktop_apps_restart_keeps_what_the_running_download_measured(
     with open(path, encoding="utf-8") as f:
         bps = json.load(f)["estimates"][us.host]["bps"]
     assert 150 * 1024 < bps < 330 * 1024, bps
+    # And how much of the partial passed its piece checks: the next start
+    # need not check it all again.
+    with open(lib._pending_downloads_path(), encoding="utf-8") as f:
+        (pending,) = json.load(f)["pending"]
+    assert (pending["verified_bytes"] or 0) >= 2 * PIECE, pending
 
 
 def test_a_download_paused_across_a_restart_shows_the_saved_estimates(download_mirrors, monkeypatch, tmp_path):
@@ -828,6 +841,9 @@ def test_a_saved_probe_result_that_is_not_fresh_gives_way_to_the_saved_estimate(
     assert [r["host"] for r in row["mirrors"]] == [us.host, fr.host, nl.host]
 
 
+_A_DATE_IN_A_STRING = {"measured_at": str(__import__("time").time() - 60)}
+
+
 def _deep(depth):
     value = {"bps": 5e6, "measured_at": 0}
     for _ in range(depth):
@@ -850,8 +866,14 @@ def _deep(depth):
         {"measured_at": None},
         {"bps": [5e6]},
         _deep(200),
+        {"bps": "1e6"},
+        {"bps": True},
+        {"bps": False},
+        _A_DATE_IN_A_STRING,
+        {"measured_at": True},
+        {"measured_at": False},
     ],
-    ids=lambda v: repr(v)[:40],
+    ids=lambda v: "a date in a string" if v is _A_DATE_IN_A_STRING else repr(v)[:40],
 )
 def test_a_malformed_saved_probe_result_counts_as_none(download_mirrors, monkeypatch, tmp_path, broken):
     import time
@@ -946,3 +968,142 @@ def test_a_second_fastest_that_cannot_time_a_download_mirror_shows_its_saved_est
     saved = mirrorrank.fresh_estimates([nl.url])[nl.url].bps
     assert saved != first
     assert _speeds(download_status(dl_id))[nl.host] == round(saved), (first, saved)
+
+
+def test_saving_while_a_probe_changes_its_results_never_fails_the_save_or_the_download(download_mirrors, caplog):
+    # A probe adds and drops this download's probe results without the
+    # downloads lock, while another thread saves the pending downloads.
+    import logging
+    import threading
+    import time
+
+    from download_mirrors_fixture import fake_zim
+
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=40))  # 2.5 MB
+    us, nl = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW  # about 8 s
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    probed = lib._active_downloads[dl_id]["_probed"]
+    now = time.time()
+    for i in range(200):
+        probed[f"{us.url}?{i}"] = mirrorrank.Estimate(1e6, now)
+    stop = threading.Event()
+
+    def probe_changes_its_results():
+        while not stop.is_set():
+            probed[nl.url + "?new"] = mirrorrank.Estimate(2e6, time.time())
+            probed.pop(nl.url + "?new", None)
+
+    changer = threading.Thread(target=probe_changes_its_results, daemon=True)
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    changer.start()
+    try:
+        with caplog.at_level(logging.WARNING, logger="zimi"):
+            for _ in range(300):
+                lib._save_pending_downloads()
+    finally:
+        stop.set()
+        changer.join(5)
+        sys.setswitchinterval(old)
+    assert not [r for r in caplog.records if "pending downloads" in r.getMessage()], "a save failed"
+    _finish(dl_id)
+
+
+def test_a_save_of_the_pending_downloads_that_fails_never_fails_the_download(download_mirrors, monkeypatch, caplog):
+    # Whatever goes wrong saving the pending downloads (here, its probe
+    # results cannot be read), the download carries on: the save is only
+    # what a restart goes by.
+    import logging
+
+    from download_mirrors_fixture import fake_zim
+
+    class Unreadable(dict):
+        def _fail(self, *a):
+            raise RuntimeError("cannot be read")
+
+        keys = items = values = __iter__ = _fail
+
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 0)  # saves after every read
+    mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=20))
+    (us,) = mirrors.mirrors
+    us.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    lib._active_downloads[dl_id]["_probed"] = Unreadable({us.url: mirrorrank.Estimate(1e6, 0)})
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        _finish(dl_id)
+    assert any("pending downloads" in r.getMessage() for r in caplog.records), [r.getMessage() for r in caplog.records]
+
+
+def test_a_huge_probe_result_is_saved_so_the_file_still_reads(download_mirrors):
+    # Whatever this download's probe results hold, what Zimi writes of them
+    # reads back: a number past what Python reads would lose every pending
+    # download in the file.
+    import json
+    import time
+
+    from download_mirrors_fixture import fake_zim
+
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=40))  # 2.5 MB
+    us, nl = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW  # about 8 s
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    lib._active_downloads[dl_id]["_probed"][us.url] = mirrorrank.Estimate(10**5000, time.time())
+    os.remove(lib._pending_downloads_path())  # what this save writes, not an earlier one
+    lib._save_pending_downloads()
+    assert os.path.exists(lib._pending_downloads_path()), "nothing could be saved"
+    with open(lib._pending_downloads_path(), encoding="utf-8") as f:
+        pending = json.load(f)["pending"]
+    assert [p["filename"] for p in pending] == [mirrors.filename]
+    assert us.url not in pending[0]["probed"], "a speed past what a float holds was kept"
+
+
+@pytest.mark.parametrize("which", ["stale", "unlisted"])
+def test_a_probe_result_that_no_longer_counts_is_not_saved(download_mirrors, which):
+    # One measured over 24 h ago, or of a download mirror the download no
+    # longer lists, would never be gone by again: it is left out of the file.
+    import json
+    import time
+
+    from download_mirrors_fixture import fake_zim
+
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=40))  # 2.5 MB
+    us, nl = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = SLOW  # about 8 s
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0), "never got going"
+    now = time.time()
+    gone = nl.url if which == "stale" else "https://127.0.0.1:1/gone/" + mirrors.filename
+    probed = lib._active_downloads[dl_id]["_probed"]
+    probed[us.url] = mirrorrank.Estimate(3e6, now - 60)
+    probed[gone] = mirrorrank.Estimate(5e6, now - 25 * 3600 if which == "stale" else now - 60)
+    lib._save_pending_downloads()
+    with open(lib._pending_downloads_path(), encoding="utf-8") as f:
+        saved = json.load(f)["pending"][0]["probed"]
+    assert us.url in saved and gone not in saved, saved
+
+
+def test_a_download_saved_before_it_has_read_its_meta4_keeps_its_probe_results(download_mirrors, monkeypatch, tmp_path):
+    # Until the .meta4 says which download mirrors it has, none is unlisted:
+    # a second restart that soon still goes by this download's probe.
+    import json
+    import time
+
+    from download_mirrors_fixture import restart_held_at_its_meta4
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    _restart_with(monkeypatch, tmp_path, None)
+    results = _probe_results({us.url: (0.5e6, time.time() - 60), nl.url: (5e6, time.time() - 60)})
+    dl_id, gate = restart_held_at_its_meta4(mirrors, mirrors.body[:PIECE], probed=results)
+    try:
+        lib._save_pending_downloads()
+        with open(lib._pending_downloads_path(), encoding="utf-8") as f:
+            saved = json.load(f)["pending"][0]["probed"]
+    finally:
+        gate.set()
+    assert set(saved) == {us.url, nl.url}, saved
+    _finish(dl_id)

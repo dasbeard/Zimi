@@ -633,8 +633,8 @@ class DesktopAPI:
         try:
             from zimi import library
 
-            # os._exit runs no exit hooks: save what Quit's hook saves first.
-            library._end_stints_at_exit()
+            # os._exit runs no exit hooks: save what Quit's hooks save first.
+            library.save_before_exit()
         finally:
             os._exit(42)
 

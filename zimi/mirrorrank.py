@@ -104,20 +104,44 @@ def _read_estimates(path):
 def _estimate(entry):
     """A saved {"bps": ..., "measured_at": ...} as an Estimate, or None when
     it makes no sense (not a mapping, a speed that is not a positive finite
-    number, a date that is not a finite one)."""
+    number, a date that is not a finite one). Only real numbers count: not
+    true or false, not a number written as text."""
     try:
-        bps, measured_at = float(entry["bps"]), float(entry["measured_at"])
-    except (TypeError, KeyError, ValueError, OverflowError):
+        bps, measured_at = _number(entry["bps"]), _number(entry["measured_at"])
+    except (TypeError, KeyError):
         return None
-    if bps > 0 and math.isfinite(bps) and math.isfinite(measured_at):
+    if bps is not None and measured_at is not None and bps > 0:
         return Estimate(bps, measured_at)
     return None
 
 
-def saved_probe_results(probed):
+def _number(value):
+    """`value` as a finite float when it is a real number (an int or a
+    float, not a bool), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:  # an int past what a float holds
+        return None
+    return value if math.isfinite(value) else None
+
+
+def saved_probe_results(probed, mirrors=None):
     """What a pending download saves of its own probe results ({url:
-    Estimate}), for probe_results to read back after a restart."""
-    return {url: e._asdict() for url, e in (probed or {}).items()}
+    Estimate}), for probe_results to read back after a restart: the fresh
+    ones, of its download mirrors `mirrors` (None: not known yet, so any)."""
+    # A copy: a probe changes `probed` without the downloads lock the save holds.
+    saved, now = {}, _now()
+    for url, (bps, measured_at) in dict(probed or {}).items():
+        # Only what reads back: finite floats (a number past what a float
+        # holds would make the whole file unreadable).
+        bps, measured_at = _number(bps), _number(measured_at)
+        if bps is None or measured_at is None:
+            continue
+        if (mirrors is None or url in mirrors) and _fresh(Estimate(bps, measured_at), now):
+            saved[url] = Estimate(bps, measured_at)._asdict()
+    return saved
 
 
 def probe_results(saved):
