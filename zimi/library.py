@@ -5457,8 +5457,8 @@ def _mirror_rows(dl):
             else "active"
             if url == current
             else "failed" if url in failed else "ready",
-            "speed_bps": round(measured[url][0]) if url in measured else None,
-            "measured_at": measured[url][1] if url in measured else None,
+            "speed_bps": round(measured[url].bps) if url in measured else None,
+            "measured_at": measured[url].measured_at if url in measured else None,
             "reason": "bad_piece" if url in dropped else None,
         }
         for url in dl.get("mirrors", [])

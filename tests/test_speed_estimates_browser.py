@@ -7,7 +7,6 @@ estimates were saved before it started, and Chromium at 390 px.
 Run: pytest tests/test_speed_estimates_browser.py -v
 """
 
-import json
 import os
 import sys
 import threading
@@ -24,6 +23,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     download_mirrors,
     download_status,
     manage_post,
+    speed_estimates_file,
     wait_for,
 )
 
@@ -56,9 +56,9 @@ def _save_estimates(estimates):
     import zimi.server as srv
 
     now = time.time()
-    saved = {h: {"bps": bps, "measured_at": now - ago} for h, (bps, ago) in estimates.items()}
-    with open(os.path.join(srv.ZIMI_DATA_DIR, "mirror_speeds.json"), "w") as f:
-        json.dump({"estimates": saved}, f)
+    saved = {h: (bps, now - ago) for h, (bps, ago) in estimates.items()}
+    with open(os.path.join(srv.ZIMI_DATA_DIR, "mirror_speeds.json"), "wb") as f:
+        f.write(speed_estimates_file(saved))
 
 
 def test_the_menu_shows_each_download_mirrors_speed_estimate_and_its_age(served):

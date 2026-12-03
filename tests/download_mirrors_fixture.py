@@ -348,6 +348,22 @@ def download_mirrors(monkeypatch, tmp_path):
         ms.close()
 
 
+def speed_estimates_file(estimates):
+    """The bytes of a speed estimates file (mirror_speeds.json) giving each
+    host in `estimates` its (bytes per second, measured_at); any other value
+    is written as the host's entry as it is (a broken one)."""
+    import json
+
+    return json.dumps(
+        {
+            "estimates": {
+                host: {"bps": e[0], "measured_at": e[1]} if isinstance(e, tuple) else e
+                for host, e in estimates.items()
+            }
+        }
+    ).encode()
+
+
 def wait_for(predicate, timeout=15.0, interval=0.05):
     """Poll until predicate() is truthy; returns its last value."""
     deadline = time.time() + timeout

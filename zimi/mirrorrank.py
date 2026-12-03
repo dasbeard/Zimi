@@ -15,6 +15,7 @@ import os
 import threading
 import time
 import urllib.request
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 log = logging.getLogger("zimi")
@@ -37,8 +38,15 @@ DEFAULT_PROBE_BYTES = 4 * 1024 * 1024
 
 # ── speed estimates ──
 
+
+class Estimate(NamedTuple):
+    """A download mirror's speed estimate."""
+
+    bps: float  # bytes per second
+    measured_at: float  # when, in seconds since the epoch
+
 _estimates_lock = threading.Lock()  # writers only; readers take the dict as it is
-_estimates = {}  # host (with port) -> (bytes per second, when measured)
+_estimates = {}  # host (with port) -> Estimate
 _estimates_path = None  # the file _estimates was read from
 
 
@@ -89,7 +97,7 @@ def _read_estimates(path):
         except (TypeError, KeyError, ValueError):
             continue
         if bps > 0 and math.isfinite(bps) and math.isfinite(measured_at):
-            estimates[host] = (bps, measured_at)
+            estimates[host] = Estimate(bps, measured_at)
     return estimates
 
 
@@ -141,7 +149,7 @@ def _save_now():
         # Logs, rather than raises, when it cannot write (the data directory gone).
         srv._atomic_write_json(
             path,
-            {"estimates": {host: {"bps": bps, "measured_at": at} for host, (bps, at) in estimates.items()}},
+            {"estimates": {host: e._asdict() for host, e in estimates.items()}},
         )
     finally:
         _write_lock.release()
@@ -158,9 +166,8 @@ atexit.register(save_at_exit)
 
 
 def fresh_estimates(urls):
-    """{url: (bytes per second, when measured)} for each of `urls` with a
-    fresh speed estimate, from memory only (no disk read: the downloads status
-    calls this)."""
+    """{url: Estimate} for each of `urls` with a fresh speed estimate, from
+    memory only (no disk read: the downloads status calls this)."""
     estimates, now = _estimates, _now()
     found = {}
     for url in urls:
@@ -173,7 +180,7 @@ def fresh_estimates(urls):
 def _fresh(estimate, now):
     """`estimate`, or None when there is none, it is too old to go by, or
     it is dated too far ahead of the clock."""
-    if estimate and -ESTIMATE_AHEAD_SECONDS <= now - estimate[1] <= ESTIMATE_FRESH_SECONDS:
+    if estimate and -ESTIMATE_AHEAD_SECONDS <= now - estimate.measured_at <= ESTIMATE_FRESH_SECONDS:
         return estimate
     return None
 
@@ -190,8 +197,8 @@ def record(url, bps, weight=BLEND_WEIGHT):
             estimates = dict(_estimates)  # readers keep the dict they took
             old = _fresh(estimates.get(_key(url)), _now())
             if old:
-                bps = old[0] + weight * (bps - old[0])
-            estimates[_key(url)] = (float(bps), _now())
+                bps = old.bps + weight * (bps - old.bps)
+            estimates[_key(url)] = Estimate(float(bps), _now())
             _estimates = estimates
             _save_soon()
     except Exception as e:
@@ -241,7 +248,7 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False):
                 first = sorted(found, key=lambda u: -found[u])
         known = fresh_estimates(urls)
     rest = [u for u in urls if u not in first]
-    timed = sorted((u for u in rest if u in known), key=lambda u: -known[u][0])
+    timed = sorted((u for u in rest if u in known), key=lambda u: -known[u].bps)
     return first + timed + [u for u in rest if u not in known]
 
 

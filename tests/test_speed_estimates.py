@@ -25,6 +25,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     download_status,
     manage_post,
     restart_paused_in_its_check,
+    speed_estimates_file,
     wait_for,
 )
 
@@ -92,7 +93,6 @@ def test_only_the_download_mirrors_with_no_fresh_estimate_are_probed(download_mi
 
 
 def test_a_small_file_starts_on_the_fastest_estimate_without_a_probe(download_mirrors, monkeypatch, tmp_path):
-    import json
     import time
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # every file is small
@@ -101,11 +101,11 @@ def test_a_small_file_starts_on_the_fastest_estimate_without_a_probe(download_mi
     now = time.time()
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {
-            nl.host: {"bps": 2e6, "measured_at": now},
-            fr.host: {"bps": 5e6, "measured_at": now - 3600},
-            us.host: {"bps": 9e6, "measured_at": now - 25 * 3600},  # stale: unknown
-        }}).encode(),
+        speed_estimates_file({
+            nl.host: (2e6, now),
+            fr.host: (5e6, now - 3600),
+            us.host: (9e6, now - 25 * 3600),  # stale: unknown
+        }),
     )
     row = _finish(_start(mirrors))
     assert _probed(mirrors) == []
@@ -147,7 +147,6 @@ def test_a_probe_of_three_download_mirrors_at_once_moves_each_estimate_a_sixth_o
 
 
 def test_fastest_goes_by_its_own_probe_not_an_old_high_estimate(download_mirrors, monkeypatch, tmp_path):
-    import json
     import time
 
     mirrors = download_mirrors(countries=("us", "nl", "fr"))
@@ -155,10 +154,10 @@ def test_fastest_goes_by_its_own_probe_not_an_old_high_estimate(download_mirrors
     high = 50 * 1024 * 1024  # measured once, an hour ago; no longer true
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {
-            us.host: {"bps": high, "measured_at": time.time() - 3600},
-            nl.host: {"bps": 1e6, "measured_at": time.time() - 3600},
-        }}).encode(),
+        speed_estimates_file({
+            us.host: (high, time.time() - 3600),
+            nl.host: (1e6, time.time() - 3600),
+        }),
     )
     us.chunk_delay = SLOW  # a probe of us takes 0.2 s or more
     fr.chunk_delay = 0.1  # and of fr, 0.4 s or more
@@ -207,7 +206,6 @@ def test_an_estimate_older_than_24_hours_counts_as_unknown_and_is_probed_again(
 def test_an_estimate_dated_in_the_future_counts_as_unknown(download_mirrors, monkeypatch, tmp_path, ahead):
     # A clock set back since it was measured, or a hand-edited file: no
     # telling how old it is, so it is not shown as "just now".
-    import json
     import time
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)  # no probe: the estimates decide
@@ -215,10 +213,10 @@ def test_an_estimate_dated_in_the_future_counts_as_unknown(download_mirrors, mon
     us, nl = mirrors.mirrors
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {
-            us.host: {"bps": 9e6, "measured_at": time.time() + ahead},
-            nl.host: {"bps": 2e6, "measured_at": time.time() - 60},
-        }}).encode(),
+        speed_estimates_file({
+            us.host: (9e6, time.time() + ahead),
+            nl.host: (2e6, time.time() - 60),
+        }),
     )
     row = _finish(_start(mirrors))
     assert active_hosts(row) == [nl.host]
@@ -227,7 +225,6 @@ def test_an_estimate_dated_in_the_future_counts_as_unknown(download_mirrors, mon
 
 def test_an_estimate_a_little_ahead_of_the_clock_still_counts(download_mirrors, monkeypatch, tmp_path):
     # Clocks drift: a few minutes ahead is still fresh.
-    import json
     import time
 
     monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 10**12)
@@ -235,7 +232,7 @@ def test_an_estimate_a_little_ahead_of_the_clock_still_counts(download_mirrors, 
     us, nl = mirrors.mirrors
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {us.host: {"bps": 9e6, "measured_at": time.time() + 4 * 60}}}).encode(),
+        speed_estimates_file({us.host: (9e6, time.time() + 4 * 60)}),
     )
     row = _finish(_start(mirrors))
     assert _speeds(row) == {us.host: 9e6, nl.host: None}
@@ -278,9 +275,7 @@ def test_estimates_survive_a_restart(download_mirrors, monkeypatch, tmp_path):
 
 def _for_each(mirrors, entry):
     """A speed estimates file giving each download mirror `entry`."""
-    import json
-
-    return json.dumps({"estimates": {m.host: entry for m in mirrors.mirrors}}).encode()
+    return speed_estimates_file({m.host: entry for m in mirrors.mirrors})
 
 
 @pytest.mark.parametrize(
@@ -429,7 +424,6 @@ def test_only_a_download_mirror_gets_a_speed_estimate(download_mirrors, short_st
 def test_a_connection_that_ends_part_way_measures_its_download_mirror_and_the_next_its_own(
     download_mirrors, short_stints, monkeypatch, tmp_path, how
 ):
-    import json
     import time
 
     mirrors = download_mirrors(countries=("us", "nl"))
@@ -437,7 +431,7 @@ def test_a_connection_that_ends_part_way_measures_its_download_mirror_and_the_ne
     known = 10 * 1024 * 1024  # fresh for both: nothing is probed, and us goes first
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {m.host: {"bps": known, "measured_at": time.time()} for m in (us, nl)}}).encode(),
+        speed_estimates_file({m.host: (known, time.time()) for m in (us, nl)}),
     )
     us.chunk_delay = nl.chunk_delay = SLOW  # each reads at about 330 KB/s
     dl_id = _start(mirrors)
@@ -458,7 +452,6 @@ def test_a_connection_that_ends_part_way_measures_its_download_mirror_and_the_ne
 def test_two_concurrent_downloads_update_estimates_at_a_quarter_weight(
     download_mirrors, short_stints, monkeypatch, tmp_path
 ):
-    import json
     import time
 
     first = download_mirrors(countries=("us",))
@@ -468,7 +461,7 @@ def test_two_concurrent_downloads_update_estimates_at_a_quarter_weight(
     known = 10 * 1024 * 1024
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {us.host: {"bps": known, "measured_at": time.time()}}}).encode(),
+        speed_estimates_file({us.host: (known, time.time())}),
     )
     a, b = _start(first), _start(second)
     _finish(a)
@@ -535,7 +528,7 @@ def test_a_long_download_updates_its_estimate_as_it_goes(download_mirrors, short
 
 
 _QUIT_MID_DOWNLOAD = r"""
-import json, os, ssl, sys, time
+import os, ssl, sys, time
 sys.path.insert(0, sys.argv[1])
 from download_mirrors_fixture import FakeMirror, PIECE, fake_zim, make_cert, make_meta4
 import zimi.library as lib
@@ -591,14 +584,13 @@ def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path
 def test_a_download_paused_across_a_restart_shows_the_saved_estimates(download_mirrors, monkeypatch, tmp_path):
     # The Change mirror menu of a download still paused after a restart,
     # before it has probed or fetched anything, shows what was measured before.
-    import json
     import time
 
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {us.host: {"bps": 3e6, "measured_at": time.time() - 60}}}).encode(),
+        speed_estimates_file({us.host: (3e6, time.time() - 60)}),
     )
     dl_id = restart_paused_in_its_check(mirrors, mirrors.body[: 2 * PIECE])
     assert wait_for(lambda: _speeds(download_status(dl_id)).get(us.host), timeout=5), _speeds(download_status(dl_id))
@@ -619,7 +611,6 @@ def test_a_stint_shorter_than_a_piece_records_nothing(download_mirrors, short_st
 def test_a_paused_download_does_not_count_as_sharing_the_line(
     download_mirrors, short_stints, monkeypatch, tmp_path
 ):
-    import json
     import time
 
     first = download_mirrors(countries=("us",))
@@ -629,7 +620,7 @@ def test_a_paused_download_does_not_count_as_sharing_the_line(
     known = 10 * 1024 * 1024
     _restart_with(
         monkeypatch, tmp_path,
-        json.dumps({"estimates": {us.host: {"bps": known, "measured_at": time.time()}}}).encode(),
+        speed_estimates_file({us.host: (known, time.time())}),
     )
     paused = _start(first)
     assert wait_for(lambda: download_status(paused)["downloaded_bytes"] > 0), "never got going"
