@@ -576,7 +576,7 @@ def test_quitting_mid_download_keeps_what_the_running_download_measured(tmp_path
     host = done.stdout.split()[-1]
     path = work / "data" / "mirror_speeds.json"
     assert path.exists(), "nothing was saved"
-    bps = json.loads(path.read_text())["estimates"][host]["bps"]
+    bps = json.loads(path.read_text(encoding="utf-8"))["estimates"][host]["bps"]
     # 16 KiB per 0.2 s, the first with no wait: under 100 KB/s for what it read.
     assert 20 * 1024 < bps < 100 * 1024, bps
 
