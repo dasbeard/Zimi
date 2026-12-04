@@ -19,6 +19,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -1339,6 +1340,11 @@ _pending_list_unknown = False
 # ... and the file is still where it was (it could not be read, or set
 # aside): no save writes over it this run, so what it lists is never lost.
 _pending_file_held = False
+# The resume has read the file this run (or found none, or set a corrupt one
+# aside). From then on every download it listed is running, queued or kept,
+# and saves write it: a passing error in a later read (the disk-usage panel's)
+# leaves what it lists unknown for that read only.
+_pending_file_read_ok = False
 
 # Pending downloads the last restart left for a later run (a peer not back
 # yet, or Zimi offline), by filename. Not running, so only this keeps them in
@@ -1422,7 +1428,11 @@ def resume_pending_downloads():
     peer / import), so trust checks re-run and .zim.tmp partials resume
     via the normal range machinery. Returns how many were resubmitted.
     """
+    global _pending_file_read_ok
     items = _read_pending_downloads()
+    # From here a passing error in a read holds nothing (unless this read
+    # held the file, and then no later read reads it).
+    _pending_file_read_ok = True
 
     # The manifest is NOT deleted up front: a crash during the resume
     # window must not lose every pending transfer. The single rewrite at
@@ -1511,8 +1521,12 @@ def resume_pending_downloads():
 
 def _pending_download_filenames():
     """Filenames recorded in downloads.json — these resume on next start, so
-    their partials are still wanted even before the resume actually fires."""
-    return {it["filename"] for it in _read_pending_downloads() if it.get("filename")}
+    their partials are still wanted even before the resume actually fires.
+    None when the file could not be read just now (_read_pending_downloads)."""
+    items = _read_pending_downloads()
+    if items is None:
+        return None
+    return {it["filename"] for it in items if it.get("filename")}
 
 
 def _text(value):
@@ -1564,7 +1578,8 @@ def _saved_as_zimi_saves(record):
 
 
 def _read_pending_downloads():
-    """The pending-download records saved in downloads.json ([] with none).
+    """The pending-download records saved in downloads.json ([] with none,
+    None when what it lists is not known for this read only).
 
     Every reader of the file goes through here. A file that cannot be parsed
     (not JSON, nested too deep, a number past what Python reads, the wrong
@@ -1572,10 +1587,12 @@ def _read_pending_downloads():
     counts as none, with a warning, and is moved aside as
     downloads.json.corrupt (replacing an older one) before anything writes
     over it, so its downloads can still be recovered by hand. A file that
-    cannot be read just now (no permission, too many open files) counts as
-    none too, and is left as it is. Either way, every partial is kept for
-    the rest of the run (classify_partials), and a file left where it was is
-    never written over that run.
+    cannot be read just now (no permission, too many open files) is left as
+    it is. Before the resume has read the file this run (the startup sweep's
+    read, or the resume's own), it counts as none: every partial is kept for
+    the rest of the run (classify_partials), and the file is never written
+    over that run. After it (the disk-usage panel's read), it is None: what
+    the file lists is unknown for that read only, and saves still write it.
     """
     global _pending_list_unknown, _pending_file_held
     path = _pending_downloads_path()
@@ -1591,17 +1608,22 @@ def _read_pending_downloads():
                 return items
         except FileNotFoundError:
             return []
-        except IsADirectoryError:  # not a file at all
-            seen = _stat(path)
         except OSError as e:
-            # Passing (no permission, too many open files): not corrupt, so
-            # it stays as it is, but what it lists is not known this time.
-            _pending_list_unknown = _pending_file_held = True
-            log.warning(
-                "downloads.json could not be read (%s): no downloads resume from it, and Zimi leaves it as it is",
-                type(e).__name__,
-            )
-            return []
+            seen = _stat(path)
+            # Not a file at all (Windows refuses to open a directory with
+            # PermissionError, elsewhere IsADirectoryError): corrupt.
+            if seen is None or stat.S_ISREG(seen.st_mode):
+                # Passing (no permission, too many open files): not corrupt, so
+                # it stays as it is, but what it lists is not known this time.
+                if _pending_file_read_ok:
+                    log.info("downloads.json could not be read just now (%s)", type(e).__name__)
+                    return None
+                _pending_list_unknown = _pending_file_held = True
+                log.warning(
+                    "downloads.json could not be read (%s): no downloads resume from it, and Zimi leaves it as it is",
+                    type(e).__name__,
+                )
+                return []
         except (ValueError, RecursionError):  # RecursionError: nested too deep to read
             pass
         with _download_lock:  # no save lands between this check and the move
@@ -1627,10 +1649,10 @@ def _stat(path):
         return None
 
 
-def _identity(stat):
-    """Which file `stat` (what os.stat said, or None) describes: a save
+def _identity(seen):
+    """Which file `seen` (what os.stat said, or None) describes: a save
     replaces the file with a new one, so this changes with every save."""
-    return stat and (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return seen and (seen.st_dev, seen.st_ino, seen.st_size, seen.st_mtime_ns)
 
 
 def classify_partials():
@@ -1656,8 +1678,10 @@ def classify_partials():
             if not d.get("cancelled") and d.get("filename")
         }
         wanted |= {q["filename"] for q in _download_queue if q.get("filename")}
-    wanted |= _pending_download_filenames()
-    keep_all = _pending_list_unknown  # it may have listed any of them
+    listed = _pending_download_filenames()
+    # It may have listed any of them: this run, or just now.
+    keep_all = _pending_list_unknown or listed is None
+    wanted |= listed or set()
 
     protected, orphaned = [], []
     try:

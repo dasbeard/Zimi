@@ -200,6 +200,35 @@ def test_a_pending_downloads_file_that_cannot_be_opened_is_set_aside(tmp_path, m
     assert (tmp_path / "downloads.json").is_file(), "the resume's save could not write the file"
 
 
+def test_a_directory_at_the_pending_downloads_file_is_set_aside_where_opening_it_is_refused(
+    tmp_path, monkeypatch, caplog
+):
+    # Windows refuses to open a directory with PermissionError, not
+    # IsADirectoryError: it is still not a file, so it is still moved aside
+    # rather than held for the run (when no save could ever write the file).
+    import builtins
+    import logging
+
+    import zimi.library as lib
+    import zimi.server as srv
+
+    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(tmp_path))
+    (tmp_path / "downloads.json").mkdir()
+    real_open = builtins.open
+
+    def windows_open(path, *args, **kwargs):
+        if os.path.isdir(path):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(lib, "open", windows_open, raising=False)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    assert [r for r in caplog.records if r.levelno == logging.WARNING and "corrupt" in r.getMessage()]
+    assert (tmp_path / "downloads.json.corrupt").is_dir()
+    assert (tmp_path / "downloads.json").is_file(), "the resume's save could not write the file"
+
+
 def test_a_corrupt_pending_downloads_file_that_cannot_be_set_aside_is_never_written_over(tmp_path):
     # Something already holds the name of the copy, so the file cannot be
     # moved there: Zimi leaves it where it is, and no save that run (the
@@ -348,29 +377,28 @@ def test_reading_the_pending_downloads_never_waits_for_a_running_download(tmp_pa
 
 def test_a_save_that_lands_while_a_corrupt_file_is_read_is_not_set_aside(tmp_path, monkeypatch):
     # Zimi reads the corrupt file, and before it sets the file aside a save
-    # writes a fresh one: the fresh one stays, and is what counts.
+    # writes a fresh one: the fresh one stays, and is what counts. The save
+    # lands once the read has closed the file (as it is checked record by
+    # record), as Windows cannot replace a file that is open.
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, CORRUPT["a pending entry that is not a record"])
-    real_load = json.load
+    real_check = lib._saved_as_zimi_saves
+    saves = []
 
-    class _SaveLandsMeanwhile:
-        def __getattr__(self, name):
-            return getattr(json, name)
-
-        @staticmethod
-        def load(f):
-            found = real_load(f)
+    def save_lands_meanwhile(record):
+        if not saves:
             assert lib._download_lock.acquire(timeout=2), "the read held the download lock"
             try:
                 lib._download_queue.append({"id": "q1", "url": "https://download.kiwix.org/zim/b_2026-01.zim",
                                             "filename": "b_2026-01.zim"})
                 lib._persist_pending_downloads()
+                saves.append(1)
             finally:
                 lib._download_lock.release()
-            return found
+        return real_check(record)
 
-    monkeypatch.setattr(lib, "json", _SaveLandsMeanwhile())
+    monkeypatch.setattr(lib, "_saved_as_zimi_saves", save_lands_meanwhile)
     monkeypatch.setattr(lib, "_download_queue", [])
     assert [it["filename"] for it in lib._read_pending_downloads()] == ["b_2026-01.zim"]
     assert not (data / "downloads.json.corrupt").exists()
@@ -473,3 +501,78 @@ def test_a_size_asked_for_that_is_not_one_is_never_saved(tmp_path, monkeypatch):
     saved = lib._read_pending_downloads()
     assert sorted(os.listdir(data)) == ["downloads.json"], "the saved file was set aside as corrupt"
     assert [(it["filename"], it["size_bytes"]) for it in saved] == [("a_2026-01.zim", None)]
+
+
+def _refused_once(monkeypatch, errno_code):
+    """The next open of downloads.json fails with `errno_code` (a passing
+    error, such as too many open files); every other open works."""
+    import builtins
+
+    import zimi.library as lib
+
+    real_open = builtins.open
+    refused = []
+
+    def open_refusing_once(path, *args, **kwargs):
+        if str(path).endswith("downloads.json") and not refused:
+            refused.append(path)
+            raise OSError(errno_code, os.strerror(errno_code), str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(lib, "open", open_refusing_once, raising=False)
+    return refused
+
+
+def _saved_filenames(data):
+    with open(data / "downloads.json", encoding="utf-8") as f:
+        return [it["filename"] for it in json.load(f)["pending"]]
+
+
+def _started_after_the_resume(tmp_path, monkeypatch):
+    """This process's Zimi once its resume has read an empty pending
+    downloads file, with download A started and saved, and an old partial no
+    download wants in its library; its data directory."""
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": []}).encode(), ["other_2026-01.zim.tmp"])
+    _held_for_the_download_window(monkeypatch)
+    assert lib.resume_pending_downloads() == 0
+    dl_id, err = lib._start_download("https://download.kiwix.org/zim/a_2026-01.zim")
+    assert dl_id and err is None
+    lib._save_pending_downloads()
+    assert _saved_filenames(data) == ["a_2026-01.zim"]
+    return data
+
+
+def test_a_passing_read_error_after_the_resume_counts_for_that_read_only(tmp_path, monkeypatch):
+    # Once the resume has read the file, a passing error in a later read (the
+    # disk-usage panel's, when too many files are open) keeps every partial
+    # for that read only, and later saves still write the file.
+    import errno
+
+    import zimi.library as lib
+
+    data = _started_after_the_resume(tmp_path, monkeypatch)
+    refused = _refused_once(monkeypatch, errno.EMFILE)
+    protected, orphaned = lib.classify_partials()
+    assert refused, "the read was never refused"
+    assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
+    dl_id, err = lib._start_download("https://download.kiwix.org/zim/b_2026-01.zim")
+    assert dl_id and err is None
+    lib._save_pending_downloads()
+    assert _saved_filenames(data) == ["a_2026-01.zim", "b_2026-01.zim"], "a save after the error was lost"
+    protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
+
+def test_a_download_cancelled_after_a_passing_read_error_does_not_come_back(tmp_path, monkeypatch):
+    import errno
+
+    import zimi.library as lib
+
+    data = _started_after_the_resume(tmp_path, monkeypatch)
+    (dl_id,) = [q["id"] for q in lib._download_queue]
+    _refused_once(monkeypatch, errno.EACCES)
+    lib.classify_partials()
+    assert lib._cancel_download(dl_id)[0] == "removed"
+    assert _saved_filenames(data) == [], "the cancelled download is still saved for the next start"

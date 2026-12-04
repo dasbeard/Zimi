@@ -360,6 +360,7 @@ def _no_downloads_kept_from_another_test(monkeypatch):
     monkeypatch.setattr(library, "_kept_pending", {})
     monkeypatch.setattr(library, "_pending_list_unknown", False)
     monkeypatch.setattr(library, "_pending_file_held", False)
+    monkeypatch.setattr(library, "_pending_file_read_ok", False)
     yield
 
 
