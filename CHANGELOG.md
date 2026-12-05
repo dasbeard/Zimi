@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Zimi starts even when its saved list of pending downloads (downloads.json) is corrupt or cannot be read: a record in a shape Zimi never saves is dropped on its own and the others resume, a file it cannot read is moved aside as downloads.json.corrupt-<UTC time> (the last 3 are kept) and a fresh one written, or downloads.json.new when the move fails, and a copy keeps the partial downloads it names, or every partial for 7 days when Zimi cannot parse it.
 - `/manage/download` and `/manage/download-batch` answer 400 for a size that is not a whole number of bytes, and a saved size that is not one counts as unknown, so the download resumes from its partial.
 - A file size a LAN peer advertises that is not a size in bytes counts as unknown, so the download from that peer starts and downloads.json still reads at the next start.
+- A paused download stays paused after a restart, and asks nothing of any server until it is resumed.
 
 ## [1.15.7]
 

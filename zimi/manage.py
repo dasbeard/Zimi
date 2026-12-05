@@ -7094,6 +7094,10 @@ def handle_manage_post(handler, parsed, data):
             if dl.get("done"):
                 return handler._json(400, {"error": "Download already finished"})
             dl["paused"] = parsed.path == "/manage/pause"
+            # A restart keeps it paused, or running, as it is now.
+            from zimi.library import _persist_pending_downloads
+
+            _persist_pending_downloads()
         return handler._json(
             200, {"status": "paused" if dl["paused"] else "resumed", "id": dl_id}
         )

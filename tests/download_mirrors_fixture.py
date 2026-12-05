@@ -28,7 +28,8 @@ Per mirror, a test can set:
     sending the download on to one of its download mirrors),
   - `meta4_gate`: a threading.Event the `.meta4` answer waits for (a test
     acts on a download before it has read its .meta4),
-and read `requests` (the Range header of every request it received),
+and read `requests` (the Range header of every request it received for the
+file), `meta4_requests` (how many times its `.meta4` was asked for),
 `abandoned` (how many replies the reader hung up on before their end) and
 `sent` (bytes written on the latest reply).
 
@@ -103,6 +104,7 @@ class FakeMirror:
         self.meta4 = None  # bytes served at <file>.meta4, set by the fixture
         self.meta4_gate = None  # an Event the .meta4 answer waits for
         self.requests = []
+        self.meta4_requests = 0  # how many times its .meta4 was asked for
         self.abandoned = 0  # replies the reader hung up on before their end
         self.sent = 0  # bytes written on the latest reply
         mirror = self
@@ -113,6 +115,7 @@ class FakeMirror:
 
             def do_GET(self):
                 if mirror.meta4 is not None and self.path.endswith(".meta4"):
+                    mirror.meta4_requests += 1
                     if mirror.meta4_gate is not None:
                         mirror.meta4_gate.wait(30)
                     self.send_response(200)

@@ -778,6 +778,11 @@ def _active_count():
     return sum(1 for d in _active_downloads.values() if not d.get("done"))
 
 
+# Filenames of pending downloads a restart is resuming paused, for
+# _enqueue_or_start to start paused. Guarded by _download_lock.
+_resuming_paused = set()
+
+
 def _launch_download(dl):
     """Move dl into an active slot and spawn its thread. Hold _download_lock."""
     dl.pop("scheduled", None)
@@ -803,10 +808,15 @@ def _enqueue_or_start(dl):
     """Either start the download immediately or place it in the queue.
 
     Returns True if queued, False if started. Caller must hold _download_lock.
+    A download a restart resumes paused (`_resuming_paused`) starts paused, and
+    asks for nothing until it is resumed.
     When download scheduling is on and we're outside the window, the download
     is queued as ``scheduled`` regardless of free slots — the watcher (or the
     window opening) releases it later.
     """
+    if dl.get("filename") in _resuming_paused:
+        dl["paused"] = True
+        dl["_paused_at_start"] = True
     if _schedule_defers_now():
         dl["scheduled"] = True
         _insert_into_queue(dl)
@@ -1425,6 +1435,9 @@ def _write_pending_downloads(also=()):
                 # choice), and whether it is locked.
                 "mirror": dl.get("_hand_picked"),
                 "mirror_locked": bool(dl.get("mirror_locked")),
+                # Paused by hand: it stays paused after a restart, and asks
+                # for nothing until it is resumed.
+                "paused": bool(dl.get("paused")),
                 # What its own mirror probes measured: after a restart it
                 # still goes by them while they are fresh. Only those of
                 # the download mirrors its .meta4 lists, once it has read it.
@@ -1494,6 +1507,10 @@ def resume_pending_downloads():
             filename = it.get("filename", "?")
             if _already_pending(filename):
                 continue
+            if it.get("paused") is True:
+                # Whichever entry point it goes back through, it starts paused.
+                with _download_lock:
+                    _resuming_paused.add(filename)
             if it.get("source") == "peer" and it.get("peer_name"):
                 dl_id, err = _start_peer_download(
                     it["peer_name"], filename, it.get("size_bytes")
@@ -1534,6 +1551,9 @@ def resume_pending_downloads():
                 log.info("Not resuming %s: %s", filename, err)
         except Exception as e:
             log.warning("Resume failed for %s: %s", it.get("filename"), e)
+        finally:
+            with _download_lock:
+                _resuming_paused.discard(it.get("filename"))
     # Single atomic rewrite, entirely under the lock: active/queued
     # entries from the resubmissions plus the deferred (kept) ones, which
     # every later save keeps too. A download completing concurrently can't
@@ -1604,6 +1624,7 @@ _SAVED_FIELDS = {
     "sha256": _is_text_or_none,
     "mirror": _is_text_or_none,
     "mirror_locked": lambda value: isinstance(value, bool),
+    "paused": lambda value: isinstance(value, bool),
     "size_bytes": _is_size_or_none,
 }
 
@@ -5053,25 +5074,33 @@ def _download_thread(dl):
     """
     tmp_dest = dl["dest"] + ".tmp"
     mirrors = list(dl.get("mirrors", [dl["url"]]))
-    # Resolve the metalink mirror list here, off the request thread (a slow
-    # or unreachable meta4 fetch must never stall the /manage/download POST).
-    meta4 = dl.get("_meta4")
-    if meta4:
-        try:
-            fetched = _fetch_mirrors(meta4)
-            if fetched and fetched.mirrors:
-                # Kept whole: each mirror's country and priority, and the
-                # piece checksums later checks read.
-                dl["_metalink"] = fetched
-                dl["mirrors"] = [m.url for m in fetched.mirrors]
-                # Here, off the request path, so the status and the Change
-                # mirror menu can show them from now on, before any probe.
-                from zimi import mirrorrank
-
-                mirrorrank.load_estimates()
-        except Exception as e:
-            log.debug("meta4 mirror fetch failed (%s) — using direct URL", e)
     try:
+        if dl.pop("_paused_at_start", False):
+            # Paused before a restart: nothing is asked of anyone, not even
+            # its .meta4, until it is resumed.
+            _wait_while_paused(dl)
+            if dl.get("cancelled"):
+                dl["done"] = True
+                dl["error"] = "Cancelled"
+                return
+        # Resolve the metalink mirror list here, off the request thread (a slow
+        # or unreachable meta4 fetch must never stall the /manage/download POST).
+        meta4 = dl.get("_meta4")
+        if meta4:
+            try:
+                fetched = _fetch_mirrors(meta4)
+                if fetched and fetched.mirrors:
+                    # Kept whole: each mirror's country and priority, and the
+                    # piece checksums later checks read.
+                    dl["_metalink"] = fetched
+                    dl["mirrors"] = [m.url for m in fetched.mirrors]
+                    # Here, off the request path, so the status and the Change
+                    # mirror menu can show them from now on, before any probe.
+                    from zimi import mirrorrank
+
+                    mirrorrank.load_estimates()
+            except Exception as e:
+                log.debug("meta4 mirror fetch failed (%s) — using direct URL", e)
         # BT-first attempt when a backend is configured AND we can find a
         # plausible torrent companion. Falls through to the HTTP mirror loop
         # on any non-success outcome — never strands the user's download.
