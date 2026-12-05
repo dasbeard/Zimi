@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Downloads start on the fastest Kiwix download mirror, and a running download can change download mirror, or lock one, without starting again.
 - Each piece of a download is checked against Kiwix's checksums: a bad piece is fetched again and its download mirror dropped, and a restart trusts the pieces it already checked.
 - Zimi remembers how fast each download mirror served it, so a download probes only the ones it has not measured in the last day, and Change mirror shows each speed with its age.
-- Zimi starts even when its saved list of pending downloads (downloads.json) is corrupt or cannot be read: it says so in its log, moves a corrupt file aside as downloads.json.corrupt when it can, leaves any other in place without writing over it, and keeps every partial download for that run.
+- Zimi starts even when its saved list of pending downloads (downloads.json) is corrupt or cannot be read: a record in a shape Zimi never saves is dropped on its own and the others resume, a file it cannot read is moved aside as downloads.json.corrupt-<UTC time> (the last 3 are kept) and a fresh one written, or downloads.json.new when the move fails, and a copy keeps the partial downloads it names, or every partial for 7 days when Zimi cannot parse it.
+- `/manage/download` and `/manage/download-batch` answer 400 for a size that is not a whole number of bytes, and a saved size that is not one counts as unknown, so the download resumes from its partial.
 - A file size a LAN peer advertises that is not a size in bytes counts as unknown, so the download from that peer starts and downloads.json still reads at the next start.
 
 ## [1.15.7]

@@ -6,6 +6,7 @@ maintain a single source of truth.
 """
 
 import atexit
+import calendar
 import datetime
 import glob
 import gzip
@@ -1328,28 +1329,55 @@ def reseed_from_ledger():
     return readded
 
 
-def _pending_downloads_path():
-    return os.path.join(_srv.ZIMI_DATA_DIR, "downloads.json")
+_PENDING = "downloads.json"
+# Where the pending downloads go while a downloads.json Zimi could not read
+# could not be set aside either: Zimi never writes over that file.
+_BESIDE = _PENDING + ".new"
+# A downloads.json Zimi could not read, or that listed a record in a shape it
+# never saves, is set aside under this name and the UTC time
+# ("downloads.json.corrupt-20261205T101530Z", then "-2", "-3" ... in the same
+# second), so its pending downloads can still be recovered by hand.
+_COPY_PREFIX = _PENDING + ".corrupt-"
+_COPY_NAME_RE = re.compile(r"^downloads\.json\.corrupt-(\d{8}T\d{6}Z)(?:-(\d+))?$")
+_COPY_TIME_FORMAT = "%Y%m%dT%H%M%SZ"
+COPIES_KEPT = 3
+# A copy Zimi could not parse keeps every partial download this long after it
+# was set aside, as Zimi cannot tell which it lists; then the 24 h stale
+# sweep and the cleanup apply again.
+UNPARSED_COPY_KEEPS_PARTIALS_SECONDS = 7 * 86400
+# The clock copies are named and aged by.
+_clock = time.time
 
+# Which file holds the pending downloads this run: None until a read has
+# judged downloads.json (the next read is then a startup read), _PENDING, or
+# _BESIDE once downloads.json could be neither read nor set aside.
+_pending_file = None
 
-# downloads.json could not be read this run (corrupt, or a passing error).
-# Zimi cannot tell which downloads it listed, so every partial counts as
-# wanted for the rest of the run, even after the file is set aside and a save
-# writes a fresh one.
-_pending_list_unknown = False
-# ... and the file is still where it was (it could not be read, or set
-# aside): no save writes over it this run, so what it lists is never lost.
-_pending_file_held = False
-# The resume has read the file this run (or found none, or set a corrupt one
-# aside). From then on every download it listed is running, queued or kept,
-# and saves write it: a passing error in a later read (the disk-usage panel's)
-# leaves what it lists unknown for that read only.
-_pending_file_read_ok = False
+# The copies set aside, by name: (the filenames their records name, or None
+# when Zimi could not parse the copy; when it was set aside). Read from disk
+# once, when first needed, and kept up to date as Zimi sets one aside or
+# deletes one, so the disk-usage panel reads no copy on its request path.
+_copies = None
+_copies_lock = threading.Lock()
 
 # Pending downloads the last restart left for a later run (a peer not back
 # yet, or Zimi offline), by filename. Not running, so only this keeps them in
 # the file whenever it is saved. Callers hold _download_lock.
 _kept_pending = {}
+
+
+def _pending_downloads_path():
+    """The file the pending downloads are read from and saved to this run."""
+    return os.path.join(_srv.ZIMI_DATA_DIR, _pending_file or _PENDING)
+
+
+def _forget_pending_file():
+    """Forget what this run knows about downloads.json and its copies (as a
+    restart does)."""
+    global _pending_file, _copies
+    _pending_file = None
+    with _copies_lock:
+        _copies = None
 
 
 def _persist_pending_downloads():
@@ -1364,11 +1392,10 @@ def _persist_pending_downloads():
         log.warning("pending downloads not saved (%s)", type(e).__name__)
 
 
-def _write_pending_downloads():
+def _write_pending_downloads(also=()):
+    """Save every pending download, and `also` (records as read from a file
+    set aside) for any download not otherwise pending. Whether it was saved."""
     from zimi import mirrorrank
-
-    if _pending_file_held:
-        return
 
     items = []
     here = set()
@@ -1411,7 +1438,9 @@ def _write_pending_downloads():
             del _kept_pending[filename]  # started again this run: that one counts
         else:
             items.append(_kept_pending[filename])
-    _srv._atomic_write_json(_pending_downloads_path(), {"pending": items})
+    pending = here | set(_kept_pending)
+    items += [it for it in also if it.get("filename") not in pending]
+    return _srv._atomic_write_json(_pending_downloads_path(), {"pending": items})
 
 
 def _save_pending_downloads():
@@ -1428,11 +1457,9 @@ def resume_pending_downloads():
     peer / import), so trust checks re-run and .zim.tmp partials resume
     via the normal range machinery. Returns how many were resubmitted.
     """
-    global _pending_file_read_ok
-    items = _read_pending_downloads()
-    # From here a passing error in a read holds nothing (unless this read
-    # held the file, and then no later read reads it).
-    _pending_file_read_ok = True
+    # A startup read: what it lists is what this start goes by, so a file it
+    # cannot read is set aside rather than counted as unknown.
+    items = _read_pending_downloads(at_startup=True)
 
     # The manifest is NOT deleted up front: a crash during the resume
     # window must not lose every pending transfer. The single rewrite at
@@ -1537,6 +1564,17 @@ def _is_text_or_none(value):
     return value is None or isinstance(value, str)
 
 
+def _is_whole_size(value):
+    """A number of bytes: a whole number, not negative, that a float holds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        as_float = float(value)
+    except OverflowError:
+        return False
+    return as_float >= 0 and as_float.is_integer()  # neither holds for inf or nan
+
+
 def _is_size_or_none(value):
     """A size in bytes (a real number, finite and not negative), or None."""
     if value is None:
@@ -1547,9 +1585,9 @@ def _is_size_or_none(value):
 
 
 def _size_or_unknown(value):
-    """`value` when it is a size in bytes Zimi saves (_is_size_or_none), else
-    None: a size it cannot vouch for counts as unknown."""
-    return value if _is_size_or_none(value) else None
+    """`value` when it is a whole number of bytes (_is_whole_size), else
+    None: a size Zimi cannot vouch for counts as unknown."""
+    return value if _is_whole_size(value) else None
 
 
 # Each field of a pending download that a restart reads, and the shapes Zimi
@@ -1577,68 +1615,238 @@ def _saved_as_zimi_saves(record):
     )
 
 
-def _read_pending_downloads():
+def _read_pending_downloads(at_startup=False):
     """The pending-download records saved in downloads.json ([] with none,
     None when what it lists is not known for this read only).
 
-    Every reader of the file goes through here. A file that cannot be parsed
-    (not JSON, nested too deep, a number past what Python reads, the wrong
-    shape, a field in a shape Zimi never saves, not a file) is corrupt: it
-    counts as none, with a warning, and is moved aside as
-    downloads.json.corrupt (replacing an older one) before anything writes
-    over it, so its downloads can still be recovered by hand. A file that
-    cannot be read just now (no permission, too many open files) is left as
-    it is. Before the resume has read the file this run (the startup sweep's
-    read, or the resume's own), it counts as none: every partial is kept for
-    the rest of the run (classify_partials), and the file is never written
-    over that run. After it (the disk-usage panel's read), it is None: what
-    the file lists is unknown for that read only, and saves still write it.
+    Every reader of the file goes through here, and nothing ever holds it. A
+    record with a field in a shape Zimi never saves is dropped on its own; a
+    size that is not a whole number of bytes counts as none. A file that lists
+    such a record, cannot be parsed (not JSON, nested too deep, a number past
+    what Python reads, the wrong shape at the top) or is not a file, or one
+    that cannot be read at startup (`at_startup`: the resume's read, or the
+    first read of the run, the startup sweep's), is set aside as a copy
+    (_set_aside) and a fresh one written. A file that cannot be read later in
+    the run (too many open files) counts as unknown for that read only (None):
+    every partial is kept for it (classify_partials), and nothing is set aside.
+    A file that vanishes between a refused open and a look at it is missing.
     """
-    global _pending_list_unknown, _pending_file_held
-    path = _pending_downloads_path()
-    while not _pending_file_held:  # one held is already warned about, and still unread
+    global _pending_file
+    at_startup = at_startup or _pending_file is None
+    if _pending_file == _BESIDE:
+        # Every partial is kept while the file is left in place, so what
+        # this one lists only matters to the resume.
+        kind, _seen, found = _load_pending(_pending_downloads_path())
+        return found[0] if kind == "read" else []
+    path = os.path.join(_srv.ZIMI_DATA_DIR, _PENDING)
+    while True:
         # Read and parse without the download lock: the disk-usage request
         # path comes here, and downloads must not wait for a disk read.
-        try:
-            with open(path, "rb") as f:
-                seen = os.fstat(f.fileno())
-                items = json.load(f)
-            items = items.get("pending", []) if isinstance(items, dict) else None
-            if isinstance(items, list) and all(_saved_as_zimi_saves(it) for it in items):
-                return items
-        except FileNotFoundError:
+        kind, seen, found = _load_pending(path)
+        if kind == "read" and not found[1]:
+            _pending_file = _PENDING
+            return found[0]
+        if kind == "missing" and not at_startup:
             return []
-        except OSError as e:
-            seen = _stat(path)
-            # Not a file at all (Windows refuses to open a directory with
-            # PermissionError, elsewhere IsADirectoryError): corrupt.
-            if seen is None or stat.S_ISREG(seen.st_mode):
-                # Passing (no permission, too many open files): not corrupt, so
-                # it stays as it is, but what it lists is not known this time.
-                if _pending_file_read_ok:
-                    log.info("downloads.json could not be read just now (%s)", type(e).__name__)
-                    return None
-                _pending_list_unknown = _pending_file_held = True
-                log.warning(
-                    "downloads.json could not be read (%s): no downloads resume from it, and Zimi leaves it as it is",
-                    type(e).__name__,
-                )
-                return []
-        except (ValueError, RecursionError):  # RecursionError: nested too deep to read
-            pass
+        if kind == "refused" and not at_startup:
+            log.info("downloads.json could not be read just now (%s)", found)
+            return None
         with _download_lock:  # no save lands between this check and the move
-            if _pending_file_held or seen is None or _identity(_stat(path)) != _identity(seen):
+            if _identity(_stat(path)) != _identity(seen):
                 continue  # a save replaced it meanwhile, or another reader set it aside: read again
-            _pending_list_unknown = True
-            try:
-                os.replace(path, path + ".corrupt")
-                kept = "kept as downloads.json.corrupt"
-            except OSError:
-                _pending_file_held = True
-                kept = "and it could not be set aside, so Zimi leaves it as it is"
-        log.warning("downloads.json is corrupt: no downloads resume from it, %s", kept)
+            return _set_aside(path, kind, found, at_startup)
+
+
+def _load_pending(path):
+    """What the pending downloads file at `path` holds, as (kind, what os.stat
+    said of it, what was found): ("read", ..., (its records in the shape Zimi
+    saves, how many others it lists, every filename its records name)),
+    ("missing", None, None), ("refused", ..., the error's name) for a file
+    that could not be read, or ("corrupt", ..., why) for anything else."""
+    seen = None
+    try:
+        with open(path, "rb") as f:
+            seen = os.fstat(f.fileno())
+            found = json.load(f)
+    except OSError as e:
+        seen = _stat(path)
+        if seen is None:
+            return "missing", None, None  # not there, or gone between the open and the look
+        # Not a file at all (Windows refuses to open a directory with
+        # PermissionError, elsewhere IsADirectoryError): corrupt.
+        if stat.S_ISREG(seen.st_mode):
+            return "refused", seen, type(e).__name__
+        return "corrupt", seen, "not a file"
+    except (ValueError, RecursionError):  # RecursionError: nested too deep to read
+        return "corrupt", seen, "not a list of pending downloads"
+    records = found.get("pending", []) if isinstance(found, dict) else None
+    if not isinstance(records, list):
+        return "corrupt", seen, "not a list of pending downloads"
+    good = [_with_size_checked(it) for it in records if _saved_as_zimi_saves(it)]
+    return "read", seen, (good, len(records) - len(good), _filenames_named(records))
+
+
+def _with_size_checked(record):
+    """`record` with a size that is not a whole number of bytes as none."""
+    if "size_bytes" not in record:
+        return record  # kept as it was saved
+    return {**record, "size_bytes": _size_or_unknown(record["size_bytes"])}
+
+
+def _filenames_named(records):
+    """Every filename the records name, whatever shape the rest of them is in."""
+    return frozenset(
+        it["filename"] for it in records if isinstance(it, dict) and isinstance(it.get("filename"), str)
+    )
+
+
+def _set_aside(path, kind, found, at_startup):
+    """Move downloads.json (what _load_pending found in it: `kind`, `found`)
+    aside as a copy, write a fresh one, say so once, and return the records
+    this read goes by. Callers hold _download_lock.
+
+    When it cannot be moved, it is left as it is, never written over, and the
+    pending downloads are saved to downloads.json.new instead. At startup a
+    readable downloads.json.new (saved by a run that could not set the file
+    aside) is what the start goes by: it then takes downloads.json's place
+    when it can."""
+    global _pending_file
+    data = _srv.ZIMI_DATA_DIR
+    records = found[0] if kind == "read" else []
+    copy = None
+    if kind != "missing":
+        copy = _new_copy_name(data)
+        try:
+            os.replace(path, os.path.join(data, copy))
+        except OSError:
+            copy = None
+        else:
+            _copy_set_aside(copy, found[2] if kind == "read" else None)
+            _prune_copies(data)
+    moved = kind == "missing" or copy is not None
+    beside = None
+    if at_startup:
+        b_kind, _seen, b_found = _load_pending(os.path.join(data, _BESIDE))
+        if b_kind == "read":
+            beside = records = b_found[0]
+    _pending_file = _PENDING if moved else _BESIDE
+    if kind == "missing" and beside is None:
         return []
-    return []
+    written = _write_pending_downloads(also=records)
+    if moved and beside is not None and written:
+        try:
+            os.remove(os.path.join(data, _BESIDE))
+        except OSError:
+            pass
+    if kind == "missing":
+        log.warning("downloads.json is missing: Zimi resumes from downloads.json.new")
+        return records
+    if kind == "read":
+        said = "downloads.json lists %d pending download(s) in a shape Zimi never saves, which do not resume" % found[1]
+    else:
+        said = "downloads.json could not be read (%s): no downloads resume from it" % found
+    if copy:
+        said += ", and it is kept as %s" % copy
+    else:
+        said += "; it could not be set aside, so Zimi leaves it as it is and saves to downloads.json.new"
+    if beside is not None:
+        said += "; Zimi resumes from downloads.json.new"
+    log.warning(said)
+    return records
+
+
+def _new_copy_name(data):
+    """A name for a copy of downloads.json set aside now, that nothing in
+    `data` has."""
+    stamp = time.strftime(_COPY_TIME_FORMAT, time.gmtime(_clock()))
+    name, n = _COPY_PREFIX + stamp, 1
+    while os.path.lexists(os.path.join(data, name)):
+        n += 1
+        name = "%s%s-%d" % (_COPY_PREFIX, stamp, n)
+    return name
+
+
+def _copy_set_aside_at(name):
+    """When the copy called `name` was set aside (epoch seconds, with its
+    place among copies set aside in the same second), or None when `name` is
+    not one."""
+    m = _COPY_NAME_RE.match(name)
+    if not m:
+        return None
+    try:
+        at = calendar.timegm(time.strptime(m.group(1), _COPY_TIME_FORMAT))
+    except ValueError:
+        return None
+    return at, int(m.group(2) or 1)
+
+
+def _copy_set_aside(name, filenames):
+    """Note a copy just set aside (`filenames`: what its records name, None
+    when it could not be parsed)."""
+    with _copies_lock:
+        if _copies is not None:
+            _copies[name] = (filenames, _copy_set_aside_at(name)[0])
+
+
+def _prune_copies(data):
+    """Delete the oldest copies beyond the last COPIES_KEPT."""
+    try:
+        names = [n for n in os.listdir(data) if _copy_set_aside_at(n)]
+    except OSError:
+        return
+    names.sort(key=_copy_set_aside_at)
+    for name in names[: max(0, len(names) - COPIES_KEPT)]:
+        copy = os.path.join(data, name)
+        try:
+            if os.path.isdir(copy) and not os.path.islink(copy):
+                os.rmdir(copy)  # only an empty one: what is in a directory is not Zimi's to delete
+            else:
+                os.remove(copy)
+        except OSError as e:
+            log.debug("Old copy %s not deleted: %s", name, type(e).__name__)
+            continue
+        with _copies_lock:
+            if _copies is not None:
+                _copies.pop(name, None)
+
+
+def _filenames_in_copy(path):
+    """What the records of the copy at `path` name, or None when Zimi cannot
+    parse it."""
+    try:
+        with open(path, "rb") as f:
+            found = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    records = found.get("pending") if isinstance(found, dict) else None
+    return _filenames_named(records) if isinstance(records, list) else None
+
+
+def _kept_by_copies():
+    """What the copies keep: (the filenames their records name, whether a
+    copy Zimi could not parse keeps every partial)."""
+    global _copies
+    with _copies_lock:
+        if _copies is None:
+            data = _srv.ZIMI_DATA_DIR
+            try:
+                names = os.listdir(data)
+            except OSError:
+                names = []
+            _copies = {}
+            for name in names:
+                when = _copy_set_aside_at(name)
+                if when:
+                    _copies[name] = (_filenames_in_copy(os.path.join(data, name)), when[0])
+        copies = list(_copies.values())
+    now = _clock()
+    named, keep_all = set(), False
+    for filenames, at in copies:
+        if filenames is None:
+            keep_all = keep_all or now - at < UNPARSED_COPY_KEEPS_PARTIALS_SECONDS
+        else:
+            named |= filenames
+    return named, keep_all
 
 
 def _stat(path):
@@ -1679,9 +1887,11 @@ def classify_partials():
         }
         wanted |= {q["filename"] for q in _download_queue if q.get("filename")}
     listed = _pending_download_filenames()
-    # It may have listed any of them: this run, or just now.
-    keep_all = _pending_list_unknown or listed is None
-    wanted |= listed or set()
+    copied, keep_every = _kept_by_copies()
+    # What it lists is not known just now, or a copy or a file left in place
+    # may list any of them.
+    keep_all = listed is None or keep_every or _pending_file == _BESIDE
+    wanted |= (listed or set()) | copied
 
     protected, orphaned = [], []
     try:
@@ -5238,6 +5448,9 @@ def _enqueue_zim_download(url, mirrors, filename, size_bytes=None, extra=None):
     """
     global _download_counter
     from zimi import nomadapi
+
+    # A size that is not a whole number of bytes counts as unknown.
+    size_bytes = _size_or_unknown(size_bytes)
 
     # Before the NOMAD hand-off and the disk-space gate, so a repeat request
     # gets the running download's id whichever route it took, and a nearly
