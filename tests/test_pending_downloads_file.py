@@ -184,29 +184,36 @@ def test_an_unreadable_pending_downloads_file_is_warned_about_and_kept(tmp_path,
     assert (tmp_path / "downloads.json.corrupt").read_bytes() == saved
 
 
-def test_a_pending_downloads_file_that_cannot_be_opened_is_set_aside(tmp_path, monkeypatch, caplog):
-    # Not a file at all: it is moved aside, so the next save can write one.
-    import logging
+def _refuse_opening(monkeypatch, error, which=None, once=False):
+    """Opening downloads.json (or any path `which` picks) fails with `error`
+    (an OSError, or a function of the path giving one): a refused read, as
+    no permission, too many open files or Windows opening a directory give.
+    With `once`, only the first such open fails. Every other open works.
+    Returns the paths it refused."""
+    import builtins
 
     import zimi.library as lib
-    import zimi.server as srv
 
-    monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(tmp_path))
-    (tmp_path / "downloads.json").mkdir()
-    with caplog.at_level(logging.WARNING, logger="zimi"):
-        assert lib.resume_pending_downloads() == 0
-    assert [r for r in caplog.records if r.levelno == logging.WARNING and "downloads.json" in r.getMessage()]
-    assert (tmp_path / "downloads.json.corrupt").is_dir()
-    assert (tmp_path / "downloads.json").is_file(), "the resume's save could not write the file"
+    real_open = builtins.open
+    which = which or (lambda path: str(path).endswith("downloads.json"))
+    refused = []
+
+    def refusing_open(path, *args, **kwargs):
+        if which(path) and not (once and refused):
+            refused.append(path)
+            raise error(path) if callable(error) else error
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(lib, "open", refusing_open, raising=False)
+    return refused
 
 
-def test_a_directory_at_the_pending_downloads_file_is_set_aside_where_opening_it_is_refused(
-    tmp_path, monkeypatch, caplog
-):
+@pytest.mark.parametrize("windows", [False, True], ids=["opening it fails as not a file", "opening it is refused"])
+def test_a_directory_at_the_pending_downloads_file_is_set_aside(tmp_path, monkeypatch, caplog, windows):
+    # Not a file at all: it is moved aside, so the next save can write one.
     # Windows refuses to open a directory with PermissionError, not
     # IsADirectoryError: it is still not a file, so it is still moved aside
     # rather than held for the run (when no save could ever write the file).
-    import builtins
     import logging
 
     import zimi.library as lib
@@ -214,17 +221,14 @@ def test_a_directory_at_the_pending_downloads_file_is_set_aside_where_opening_it
 
     monkeypatch.setattr(srv, "ZIMI_DATA_DIR", str(tmp_path))
     (tmp_path / "downloads.json").mkdir()
-    real_open = builtins.open
-
-    def windows_open(path, *args, **kwargs):
-        if os.path.isdir(path):
-            raise PermissionError(13, "Permission denied", str(path))
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(lib, "open", windows_open, raising=False)
+    if windows:
+        _refuse_opening(
+            monkeypatch, lambda path: PermissionError(13, "Permission denied", str(path)), which=os.path.isdir
+        )
     with caplog.at_level(logging.WARNING, logger="zimi"):
         assert lib.resume_pending_downloads() == 0
-    assert [r for r in caplog.records if r.levelno == logging.WARNING and "corrupt" in r.getMessage()]
+    said = "corrupt" if windows else "downloads.json"  # as each of the two tests merged here checked
+    assert [r for r in caplog.records if r.levelno == logging.WARNING and said in r.getMessage()]
     assert (tmp_path / "downloads.json.corrupt").is_dir()
     assert (tmp_path / "downloads.json").is_file(), "the resume's save could not write the file"
 
@@ -315,21 +319,13 @@ def test_a_pending_downloads_file_zimi_cannot_read_now_is_left_alone(tmp_path, m
     # A passing failure to read it (no permission, too many open files) is
     # not corruption: the file stays where it is, and as Zimi cannot tell
     # what it lists, every partial is kept.
-    import builtins
     import logging
 
     import zimi.library as lib
 
     saved = json.dumps({"pending": [A_LISTED_DOWNLOAD]}).encode()
     data = _in_process(tmp_path, monkeypatch, saved, ["other_2026-01.zim.tmp"])
-    real_open = builtins.open
-
-    def refusing_open(path, *args, **kwargs):
-        if str(path).endswith("downloads.json"):
-            raise PermissionError(13, "Permission denied", str(path))
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(lib, "open", refusing_open, raising=False)
+    _refuse_opening(monkeypatch, lambda path: PermissionError(13, "Permission denied", str(path)))
     with caplog.at_level(logging.WARNING, logger="zimi"):
         protected, orphaned = lib.classify_partials()
         assert lib.resume_pending_downloads() == 0
@@ -503,26 +499,6 @@ def test_a_size_asked_for_that_is_not_one_is_never_saved(tmp_path, monkeypatch):
     assert [(it["filename"], it["size_bytes"]) for it in saved] == [("a_2026-01.zim", None)]
 
 
-def _refused_once(monkeypatch, errno_code):
-    """The next open of downloads.json fails with `errno_code` (a passing
-    error, such as too many open files); every other open works."""
-    import builtins
-
-    import zimi.library as lib
-
-    real_open = builtins.open
-    refused = []
-
-    def open_refusing_once(path, *args, **kwargs):
-        if str(path).endswith("downloads.json") and not refused:
-            refused.append(path)
-            raise OSError(errno_code, os.strerror(errno_code), str(path))
-        return real_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(lib, "open", open_refusing_once, raising=False)
-    return refused
-
-
 def _saved_filenames(data):
     with open(data / "downloads.json", encoding="utf-8") as f:
         return [it["filename"] for it in json.load(f)["pending"]]
@@ -553,7 +529,7 @@ def test_a_passing_read_error_after_the_resume_counts_for_that_read_only(tmp_pat
     import zimi.library as lib
 
     data = _started_after_the_resume(tmp_path, monkeypatch)
-    refused = _refused_once(monkeypatch, errno.EMFILE)
+    refused = _refuse_opening(monkeypatch, lambda path: OSError(errno.EMFILE, os.strerror(errno.EMFILE), str(path)), once=True)
     protected, orphaned = lib.classify_partials()
     assert refused, "the read was never refused"
     assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
@@ -572,7 +548,7 @@ def test_a_download_cancelled_after_a_passing_read_error_does_not_come_back(tmp_
 
     data = _started_after_the_resume(tmp_path, monkeypatch)
     (dl_id,) = [q["id"] for q in lib._download_queue]
-    _refused_once(monkeypatch, errno.EACCES)
+    _refuse_opening(monkeypatch, lambda path: OSError(errno.EACCES, os.strerror(errno.EACCES), str(path)), once=True)
     lib.classify_partials()
     assert lib._cancel_download(dl_id)[0] == "removed"
     assert _saved_filenames(data) == [], "the cancelled download is still saved for the next start"

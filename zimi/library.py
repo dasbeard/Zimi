@@ -1529,15 +1529,15 @@ def _pending_download_filenames():
     return {it["filename"] for it in items if it.get("filename")}
 
 
-def _text(value):
+def _is_text(value):
     return isinstance(value, str)
 
 
-def _text_or_none(value):
+def _is_text_or_none(value):
     return value is None or isinstance(value, str)
 
 
-def _size_or_none(value):
+def _is_size_or_none(value):
     """A size in bytes (a real number, finite and not negative), or None."""
     if value is None:
         return True
@@ -1547,9 +1547,9 @@ def _size_or_none(value):
 
 
 def _size_or_unknown(value):
-    """`value` when it is a size in bytes Zimi saves (_size_or_none), else
+    """`value` when it is a size in bytes Zimi saves (_is_size_or_none), else
     None: a size it cannot vouch for counts as unknown."""
-    return value if _size_or_none(value) else None
+    return value if _is_size_or_none(value) else None
 
 
 # Each field of a pending download that a restart reads, and the shapes Zimi
@@ -1559,14 +1559,14 @@ def _size_or_unknown(value):
 # partial passed its piece checks ("verified_bytes": then it is checked from
 # the start) and the download's own probe results ("probed").
 _SAVED_FIELDS = {
-    "url": _text,
-    "filename": _text,
-    "source": _text,
-    "peer_name": _text,
-    "sha256": _text_or_none,
-    "mirror": _text_or_none,
+    "url": _is_text,
+    "filename": _is_text,
+    "source": _is_text,
+    "peer_name": _is_text,
+    "sha256": _is_text_or_none,
+    "mirror": _is_text_or_none,
     "mirror_locked": lambda value: isinstance(value, bool),
-    "size_bytes": _size_or_none,
+    "size_bytes": _is_size_or_none,
 }
 
 
