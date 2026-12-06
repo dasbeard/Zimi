@@ -1790,6 +1790,8 @@
   "dl_mirror_fastest": "Le plus rapide (tester à nouveau)",
   "dl_mirror_measured": "{speed} Mo/s · {when}",
   "dl_mirror_measured_kb": "{speed} Ko/s · {when}",
+  "dl_speed": "{speed} Mo/s",
+  "dl_speed_kb": "{speed} Ko/s",
   "dl_mirror_not_measured": "non mesuré",
   "dl_mirror_age_now": "à l’instant",
   "dl_mirror_age_min": "il y a {n} min",

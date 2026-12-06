@@ -7670,7 +7670,7 @@ async function _refreshDownloadsInner(useCache) {
         const recent = useCache ? (_dlRates[dl.id] || {}).bps : _dlRecentRate(dl, _dlNow);
         bps = recent != null ? recent : (dl.elapsed > 0 && dl.downloaded_bytes > 0 ? dl.downloaded_bytes / dl.elapsed : 0);
       }
-      const speed = (bps / 1024 / 1024).toFixed(1);
+      const speed = _dlSpeed(bps);
       // Below a kilobyte a second the transfer is stalled, and an ETA from
       // a rate decaying toward zero grows without bound ("12d left").
       const eta = (bps > _DL_STALL_BPS && dl.total_bytes && dl.total_bytes > dl.downloaded_bytes)
@@ -7697,7 +7697,7 @@ async function _refreshDownloadsInner(useCache) {
       } else if (indeterminate) {
         h += '<span class="dl-size">' + tH('bt_connecting') + '</span>';
       } else {
-        h += '<span class="dl-size">' + dlStr + ' / ' + totalStr + ' · ' + Math.round(pct) + '% · ' + speed + ' MB/s' + (eta ? ' · ' + esc(eta) : '') + '</span>';
+        h += '<span class="dl-size">' + dlStr + ' / ' + totalStr + ' · ' + Math.round(pct) + '% · ' + tH(speed.kb ? 'dl_speed_kb' : 'dl_speed', {speed: speed.text}) + (eta ? ' · ' + esc(eta) : '') + '</span>';
       }
       h += '</div>';
 
@@ -8026,6 +8026,16 @@ function _mirrorAge(measuredAt) {
   return t('dl_mirror_age_h', {n: fmtNum(Math.floor(s / 3600))});
 }
 
+// A speed in bytes a second, as the download row and the Change mirror menu
+// show it: MB/s (MiB, as the row counts bytes) to one decimal, in the
+// language's own digits; under 0.1 MB/s, whole KB/s rather than "0.0". `kb`
+// picks the unit's i18n key (dl_speed / dl_speed_kb and the menu's own).
+function _dlSpeed(bps) {
+  var kb = bps > 0 && bps < 0.1 * 1024 * 1024;
+  return {kb: kb, text: kb ? fmtNum(Math.max(1, Math.round(bps / 1024)))
+    : fmtNum(bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1})};
+}
+
 // Change mirror: the shared context menu, opened from a running HTTP
 // download's mirror chip. "Fastest (test again)" probes again; each download
 // mirror shows its host, country and its speed estimate with its age, or
@@ -8041,13 +8051,11 @@ function _openChangeMirror(btn, id) {
     var off = r.state === 'failed' || r.state === 'dropped';
     var bits = [esc(r.host)];
     if (r.country) bits.push(esc(String(r.country).toUpperCase()));
-    // MB/s as the download row counts them (MiB), in the language's own digits;
-    // under 0.1 MB/s, whole KB/s rather than "0.0".
+    // As the download row shows its speed (_dlSpeed).
     if (r.speed_bps) {
-      var kb = r.speed_bps < 0.1 * 1024 * 1024;
-      bits.push(tH(kb ? 'dl_mirror_measured_kb' : 'dl_mirror_measured', {
-        speed: kb ? fmtNum(Math.max(1, Math.round(r.speed_bps / 1024))) : fmtNum(r.speed_bps / 1024 / 1024, {minimumFractionDigits: 1, maximumFractionDigits: 1}),
-        when: _mirrorAge(r.measured_at)}));
+      var sp = _dlSpeed(r.speed_bps);
+      bits.push(tH(sp.kb ? 'dl_mirror_measured_kb' : 'dl_mirror_measured', {
+        speed: sp.text, when: _mirrorAge(r.measured_at)}));
     } else {
       bits.push(tH('dl_mirror_not_measured'));
     }

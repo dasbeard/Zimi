@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Cancelling a download deletes its partial file (`.zim.tmp`), unless the same file was downloaded again meanwhile.
 - A finished download is checked against the whole-file sha-256 its .meta4 publishes before it is installed (the row says checking): a file that does not match has every piece checked again and the bad ones fetched again, and fails with a generic error if it still does not match.
 - A download's row in `/manage/downloads` gives the file's size in `total_bytes` as soon as it is known, so a LAN peer download shows the size the peer advertised before the peer answers.
+- A download's row shows its speed in the language's own unit and digits (Arabic م.ب/ث, French Mo/s, Russian МБ/с), as the Change mirror menu does, and under 0.1 MB/s in KB/s.
 
 ## [1.15.7]
 

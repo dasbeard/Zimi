@@ -1790,6 +1790,8 @@
   "dl_mirror_fastest": "最快（重新测试）",
   "dl_mirror_measured": "{speed} MB/s · {when}",
   "dl_mirror_measured_kb": "{speed} KB/s · {when}",
+  "dl_speed": "{speed} MB/s",
+  "dl_speed_kb": "{speed} KB/s",
   "dl_mirror_not_measured": "未测量",
   "dl_mirror_age_now": "刚刚",
   "dl_mirror_age_min": "{n} 分钟前",

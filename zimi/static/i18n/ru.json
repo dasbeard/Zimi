@@ -1790,6 +1790,8 @@
   "dl_mirror_fastest": "Самое быстрое (проверить снова)",
   "dl_mirror_measured": "{speed} МБ/с · {when}",
   "dl_mirror_measured_kb": "{speed} КБ/с · {when}",
+  "dl_speed": "{speed} МБ/с",
+  "dl_speed_kb": "{speed} КБ/с",
   "dl_mirror_not_measured": "не измерено",
   "dl_mirror_age_now": "только что",
   "dl_mirror_age_min": "{n} мин назад",
