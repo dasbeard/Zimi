@@ -5994,7 +5994,9 @@ def _get_downloads():
                     size = os.path.getsize(dl["dest"])
             except OSError:
                 pass
-            total = dl.get("total_bytes", 0)
+            # The file's size: as the source said it once connected, else
+            # the size it was asked for with (a peer's advertised size).
+            total = dl.get("total_bytes") or dl.get("size_bytes") or 0
             downloaded = dl.get("downloaded_bytes", 0)
             pct = min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0
             # The download mirror in use, as the rows say; else the direct URL.

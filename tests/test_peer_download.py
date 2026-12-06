@@ -259,3 +259,57 @@ class PeerShareToggleTests(unittest.TestCase):
             dl_id, err = lib._start_peer_download("any-peer", "some_2026-01.zim")
         self.assertIsNone(dl_id)
         self.assertIn("sharing is turned off", err)
+
+
+def test_the_row_of_a_peer_download_shows_the_size_the_peer_advertised_before_it_answers(tmp_path, monkeypatch):
+    """The /manage/downloads row's total_bytes is the file's size as soon as
+    it is known: for a peer download, the size the peer advertised, even
+    while the peer has not answered yet. (size_bytes is the size of the
+    installed file on disk, 0 until it lands.)"""
+    import zimi.p2p_discovery as disc
+
+    answer = threading.Event()
+
+    class _SlowPeer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            answer.wait(15)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(_BODY)))
+            self.end_headers()
+            self.wfile.write(_BODY)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowPeer)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    from zimi import p2p
+
+    monkeypatch.setattr(_srv, "ZIM_DIR", str(tmp_path))
+    monkeypatch.setattr(_srv, "ZIMI_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(p2p, "get_backend", lambda *a, **k: None)
+    monkeypatch.setattr(disc, "get_peers", lambda: [{"name": "slow", "host": "127.0.0.1", "port": server.server_address[1]}])
+    monkeypatch.setattr(disc, "is_share_enabled", lambda: True)
+    monkeypatch.setattr(disc, "fetch_peer_list", lambda name: [{"file": "slowpeer_2026-01.zim", "size_bytes": len(_BODY)}])
+    monkeypatch.setattr(lib, "_post_download_finalize", lambda dl: None)
+    monkeypatch.setattr(lib._srv, "open_archive", lambda path: object())
+    try:
+        dl_id, err = lib._start_peer_download("slow", "slowpeer_2026-01.zim")
+        assert err is None
+        time.sleep(0.5)  # it has asked; the peer has not answered
+        row = next(r for r in lib._get_downloads() if r["id"] == dl_id)
+        assert not row["done"]
+        assert row["total_bytes"] == len(_BODY), row
+        answer.set()
+        deadline = time.time() + 15
+        while time.time() < deadline and not _srv._active_downloads[dl_id].get("done"):
+            time.sleep(0.05)
+        row = next(r for r in lib._get_downloads() if r["id"] == dl_id)
+        assert row["error"] is None and row["total_bytes"] == len(_BODY)
+        assert row["size_bytes"] == len(_BODY)  # installed: its size on disk
+    finally:
+        answer.set()
+        server.shutdown()
+        server.server_close()
+        _srv._active_downloads.pop(dl_id, None)
