@@ -1892,7 +1892,8 @@ def classify_partials():
     an entry in the active table (including a failed-but-retryable one that the
     UI still shows a Retry button for; Retry resumes it from the partial via
     Range), a queued entry, or a pending entry that resumes on next start. A
-    cancelled download is not protected — its partial was already removed. A
+    cancelled download is not protected: its partial is deleted when its
+    download thread ends (at once, for a queued one; _remove_cancelled_partial). A
     bare ``.zim.tmp`` with no matching download record is *orphaned* — the only
     thing cleanup targets — regardless of how recent it is. Each list holds
     ``{filename, size_bytes, age_hours}`` dicts.
@@ -1948,6 +1949,7 @@ def _cancel_download(dl_id):
         for i, q in enumerate(_download_queue):
             if q["id"] == dl_id:
                 del _download_queue[i]
+                _remove_cancelled_partial(q)
                 _persist_pending_downloads()
                 return "removed", 200
         dl = _active_downloads.get(dl_id)
@@ -1958,6 +1960,20 @@ def _cancel_download(dl_id):
         dl["cancelled"] = True
         _persist_pending_downloads()
     return "cancelling", 200
+
+
+def _remove_cancelled_partial(dl):
+    """Delete the partial of `dl`, a cancelled download no thread is writing,
+    unless another download of the same file has taken it up since (a
+    Download click right after Cancel). Callers hold _download_lock."""
+    if _live_download_id_locked(dl["filename"]):
+        return
+    try:
+        os.remove(dl["dest"] + ".tmp")
+    except FileNotFoundError:
+        pass  # none yet, or already renamed into place
+    except OSError as e:
+        log.warning("Partial of cancelled %s not deleted: %s", loggable(dl["filename"]), type(e).__name__)
 
 
 def _start_scheduled_now(dl_id):
@@ -5345,6 +5361,8 @@ def _download_thread(dl):
     finally:
         # Always promote the next queued download into this freed slot.
         with _download_lock:
+            if dl.get("cancelled"):
+                _remove_cancelled_partial(dl)
             _drain_queue()
             _persist_pending_downloads()
         # An installed update leaves the old version's seed pointing at a

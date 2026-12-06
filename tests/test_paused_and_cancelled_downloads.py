@@ -151,3 +151,76 @@ def test_a_saved_paused_that_is_not_true_or_false_is_not_a_record_zimi_saves(
     with open(lib._pending_downloads_path(), "w", encoding="utf-8") as f:
         json.dump({"pending": [{"url": mirrors.meta4_url, "filename": mirrors.filename, "paused": paused}]}, f)
     assert lib.resume_pending_downloads() == 0
+
+
+# ── cancel deletes the partial ──
+
+
+def _partials():
+    import zimi.server as srv
+
+    return sorted(n for n in os.listdir(srv.ZIM_DIR) if n.endswith(".zim.tmp"))
+
+
+def test_cancelling_a_running_download_deletes_its_partial_and_no_other(download_mirrors):
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.mirrors[0].chunk_delay = 0.05
+    with open(_zim_dir_file("other_2026-01.zim.tmp"), "wb") as f:
+        f.write(b"another download's partial")
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= PIECE)
+    assert _partials() == sorted(["other_2026-01.zim.tmp", mirrors.filename + ".tmp"])
+    assert lib._cancel_download(dl_id)[0] == "cancelling"
+    assert _finish(dl_id)["error"] == "Cancelled"
+    assert _partials() == ["other_2026-01.zim.tmp"]
+    with open(_zim_dir_file("other_2026-01.zim.tmp"), "rb") as f:
+        assert f.read() == b"another download's partial"
+
+
+def test_cancelling_a_queued_download_deletes_its_partial(download_mirrors, monkeypatch):
+    monkeypatch.setenv("ZIMI_MAX_CONCURRENT_DOWNLOADS", "1")
+    running = download_mirrors(countries=("us",))
+    running.mirrors[0].chunk_delay = 0.05
+    waiting = download_mirrors(same_mirrors_as=running, filename="waiting_2026-01.zim")
+    first = _start(running)
+    assert wait_for(lambda: download_status(first)["downloaded_bytes"] > 0)
+    with open(_zim_dir_file(waiting.filename + ".tmp"), "wb") as f:
+        f.write(waiting.body[:PIECE])
+    queued = _start(waiting)
+    assert download_status(queued)["queued"] is True
+    assert lib._cancel_download(queued) == ("removed", 200)
+    assert _partials() == [running.filename + ".tmp"]
+
+
+def test_a_download_started_again_while_the_cancelled_one_ends_keeps_its_partial(download_mirrors):
+    # Cancel a paused download, then Download again at once: the new download
+    # takes up the same partial before the cancelled one's thread has ended
+    # (paused, it writes nothing more). That partial is the new download's
+    # now, and it finishes.
+    mirrors = download_mirrors(countries=("us",))
+    us = mirrors.mirrors[0]
+    us.chunk_delay = 0.05
+    cancelled = _start(mirrors)
+    assert wait_for(lambda: download_status(cancelled)["downloaded_bytes"] >= PIECE)
+    manage_post("/manage/pause", id=cancelled)
+    us.chunk_delay = 0.2
+    assert lib._cancel_download(cancelled)[0] == "cancelling"
+    again = _start(mirrors)
+    assert again != cancelled
+    assert _finish(cancelled)["error"] == "Cancelled"
+    assert _partials() == [mirrors.filename + ".tmp"]
+    us.chunk_delay = 0
+    row = _finish(again)
+    assert row["error"] is None, row["error"]
+    with open(_zim_dir_file(mirrors.filename), "rb") as f:
+        assert f.read() == mirrors.body
+
+
+def test_a_download_that_failed_keeps_its_partial_for_retry(download_mirrors):
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.mirrors[0].drop_after = PIECE  # cut off every time, a piece in
+    mirrors.origin.fail_status = 503
+    dl_id = _start(mirrors)
+    assert _finish(dl_id)["error"] not in (None, "Cancelled")
+    assert _partials() == [mirrors.filename + ".tmp"]
+    assert os.path.getsize(_zim_dir_file(mirrors.filename + ".tmp")) >= PIECE
