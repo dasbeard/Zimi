@@ -1040,3 +1040,25 @@ def test_the_resume_goes_on_when_the_list_saved_beside_the_file_is_gone(tmp_path
     _start_b()
     assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
     assert (data / "downloads.json").read_bytes() == saved
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [[_other_record()], [_other_record(), _record(size_bytes="big")]],
+    ids=["clean", "with a bad record"],
+)
+def test_a_readable_file_is_what_the_next_start_goes_by_and_a_list_saved_beside_it_goes(
+    tmp_path, monkeypatch, listed
+):
+    # downloads.json.new is the list only while downloads.json cannot be
+    # read. Once it can be (a bad record in it is dropped on its own), it is
+    # what Zimi goes by, and the list beside it is out of date: it goes, so a
+    # later start can never go by it.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": listed}).encode())
+    (data / "downloads.json.new").write_text(json.dumps({"pending": [_record(filename="c_2026-01.zim")]}), encoding="utf-8")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")  # each waits, saved, for a run that may use the internet
+    assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data) == ["b_2026-01.zim"]
+    assert not (data / "downloads.json.new").exists()
