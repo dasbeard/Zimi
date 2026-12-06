@@ -4373,6 +4373,60 @@ def _file_sha256(path):
     return h.hexdigest()
 
 
+def _sha256_of(dl, path):
+    """Hex sha256 of the file at `path`, read in chunks while the row says
+    it is checking; None when `dl` is cancelled meanwhile."""
+    h = hashlib.sha256()
+    dl["checking"] = True
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(_SHA_CHUNK), b""):
+                if dl.get("cancelled"):
+                    return None
+                h.update(chunk)
+    finally:
+        dl["checking"] = False
+    return h.hexdigest()
+
+
+def _whole_file_matches(dl, tmp_dest):
+    """Whether the downloaded file matches the whole-file sha-256 its .meta4
+    publishes (True when it publishes none). One more full read of the file.
+
+    A file that does not match has every piece checked again (the bytes a
+    restart trusted too), and is fetched again from the first bad piece on;
+    then it is hashed again. False when it still does not match, or no
+    piece is bad to fetch again; None when cancelled meanwhile."""
+    want = getattr(dl.get("_metalink"), "sha256", None)
+    if not want:
+        return True
+    got = _sha256_of(dl, tmp_dest)
+    if got is None or got == want:
+        return got and True
+    metalink = _piece_checksums(dl)
+    if not metalink:
+        return False
+    log.warning("%s does not match its sha-256: checking every piece", loggable(dl["filename"]))
+    had = os.path.getsize(tmp_dest)
+    dl["_verified_bytes"] = 0  # what a restart trusted is checked too
+    _check_partial(dl, None, tmp_dest, metalink)  # cut at the first bad piece
+    if dl.get("cancelled"):
+        return None
+    if os.path.getsize(tmp_dest) == had:
+        return False  # every piece passed: nothing to fetch again
+    dropped = dl.get("_mirror_dropped", ())
+    for url in [u for u in dl.get("mirrors", ()) if u not in dropped] + [dl["url"]]:
+        ok, _err = _download_from_url(dl, url, tmp_dest)
+        if dl.get("cancelled"):
+            return None
+        if ok:
+            break
+    else:
+        return False
+    got = _sha256_of(dl, tmp_dest)
+    return None if got is None else got == want
+
+
 def _checksum_ok(dl, path):
     """True unless the download names a checksum (``_sha256``) the file does not have."""
     want = dl.get("_sha256")
@@ -5302,6 +5356,16 @@ def _download_thread(dl):
                 }
             )
             return
+        # The whole file against the sha-256 its .meta4 publishes, before
+        # anything else reads it as a ZIM.
+        matched = _whole_file_matches(dl, tmp_dest)
+        if dl.get("cancelled"):
+            dl["done"] = True
+            dl["error"] = "Cancelled"
+            return
+        if not matched:
+            log.error("Downloaded file does not match its .meta4 sha-256: %s", loggable(dl["filename"]))
+            raise RuntimeError("downloaded file does not match its .meta4 checksum")
         # Same libzim gate as the BT path: a complete-but-corrupt file must
         # never be installed, whatever transport delivered it. Raising here
         # lands in the non-transient handler below (tmp removed, error set).

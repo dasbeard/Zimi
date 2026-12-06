@@ -182,7 +182,7 @@ def test_when_every_mirror_is_dropped_or_failed_the_error_is_generic(
 def test_a_meta4_without_pieces_downloads_as_before_with_nothing_checked(download_mirrors):
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
-    mirrors.set_meta4(with_pieces=False)
+    mirrors.set_meta4(with_pieces=False, with_sha256=False)
     us.corrupt_piece = 2  # nothing to check it against: it lands as sent
     row = _finish(_start(mirrors))
     assert row["error"] is None
@@ -201,6 +201,8 @@ def test_after_a_restart_the_download_trusts_its_verified_bytes_and_checks_the_r
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     body = mirrors.body
+    # With no whole-file sha-256 in the .meta4 to say otherwise:
+    mirrors.set_meta4(with_sha256=False)
     # Piece 0 is planted wrong but was verified before the restart: it is not
     # hashed again, so it stays. Piece 3, past the verified bytes, is checked.
     planted = _flipped(body[:PIECE])
@@ -371,7 +373,9 @@ def test_pieces_the_meta4_has_no_checksum_for_land_unchecked(download_mirrors):
 
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
-    # Checksums for the first six of the eight pieces only.
+    # Checksums for the first six of the eight pieces only, and none for the
+    # whole file.
+    mirrors.set_meta4(with_sha256=False)
     _rewrite_piece_hashes(mirrors, lambda h: b"".join(re.findall(rb"\s*<hash>[^<]*</hash>", h)[:6]) + b"\n")
     us.corrupt_piece = 6
     row = _finish(_start(mirrors))
@@ -491,6 +495,7 @@ def test_a_partial_from_before_piece_checks_is_read_back_once_whichever_mirrors_
     mirrors = download_mirrors(countries=("us", "nl"))
     us, nl = mirrors.mirrors
     us.fail_status = 503  # the next mirror goes on from the same partial
+    mirrors.set_meta4(with_sha256=False)  # its hash would read the whole file once more
     reads = _partial_reads(monkeypatch, mirrors)
     row = _finish(restart_with_partial(mirrors, mirrors.body[: 4 * PIECE]))
     assert row["error"] is None
@@ -742,3 +747,133 @@ def test_a_mirror_that_sent_the_start_of_a_piece_another_got_wrong_is_not_blamed
     assert us.requests[:2] == [f"bytes={2 * PIECE}-", f"bytes={3 * PIECE + 3 * PIECE // 4}-"], us.requests
     assert f"bytes={3 * PIECE}-" in us.requests, us.requests
     assert _states(row)[us.host][0] != "dropped", _states(row)
+
+
+# ── the whole file against the .meta4's sha-256 ──
+
+
+def _a_partial_damaged_inside_its_verified_bytes(body):
+    """Piece 1 damaged on disk (after it was verified), and piece 3, past the
+    verified bytes, too."""
+    return (
+        body[:PIECE]
+        + _flipped(body[PIECE : 2 * PIECE])
+        + body[2 * PIECE : 3 * PIECE]
+        + _flipped(body[3 * PIECE : 4 * PIECE])
+    )
+
+
+def test_a_file_damaged_inside_its_verified_bytes_is_caught_by_its_sha256_and_mended_before_it_is_installed(
+    download_mirrors,
+):
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    body = mirrors.body
+    partial = _a_partial_damaged_inside_its_verified_bytes(body)
+    row = _finish(restart_with_partial(mirrors, partial, verified_bytes=3 * PIECE))
+    assert row["error"] is None, row["error"]
+    assert _finished_bytes(mirrors) == body
+    assert not os.path.exists(os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp"))
+    # The rest after the verified bytes, then everything from the bad piece on.
+    assert us.requests == [f"bytes={3 * PIECE}-", f"bytes={PIECE}-"], (us.requests, nl.requests)
+    # Damaged on this disk: no download mirror sent it, and none is dropped.
+    assert all(r["state"] != "dropped" for r in row["mirrors"])
+
+
+def test_a_file_that_never_matches_its_sha256_fails_with_a_generic_error_and_is_not_installed(
+    download_mirrors,
+):
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    mirrors.set_meta4(sha256="0" * 64)
+    row = _finish(_start(mirrors))
+    assert row["error"] == "Download failed"
+    assert not os.path.exists(os.path.join(srv.ZIM_DIR, mirrors.filename))
+    # Every piece passed: nothing to fetch again.
+    assert (us.requests, nl.requests) == ([None], [])
+
+
+def test_a_file_mended_by_its_piece_checks_that_still_does_not_match_its_sha256_fails(
+    download_mirrors,
+):
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.set_meta4(sha256="0" * 64)
+    partial = _a_partial_damaged_inside_its_verified_bytes(mirrors.body)
+    row = _finish(restart_with_partial(mirrors, partial, verified_bytes=3 * PIECE))
+    assert row["error"] == "Download failed"
+    assert not os.path.exists(os.path.join(srv.ZIM_DIR, mirrors.filename))
+    # Mended once, from the bad piece on, and no more.
+    assert mirrors.mirrors[0].requests == [f"bytes={3 * PIECE}-", f"bytes={PIECE}-"]
+
+
+def test_a_file_whose_pieces_cannot_say_where_it_is_wrong_fails_with_a_generic_error(
+    download_mirrors,
+):
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.set_meta4(sha256="0" * 64, with_pieces=False)
+    row = _finish(_start(mirrors))
+    assert row["error"] == "Download failed"
+    assert not os.path.exists(os.path.join(srv.ZIM_DIR, mirrors.filename))
+    assert mirrors.mirrors[0].requests == [None]
+
+
+def _held_at_its_hash(monkeypatch, mirrors):
+    """Hold the download of `mirrors` as it opens its finished file to hash it
+    (no other read of a fresh download opens it), until the returned Event is
+    set."""
+    import builtins
+    import threading
+
+    real = builtins.open
+    go_on = threading.Event()
+
+    def held(path, mode="r", *a, **k):
+        if str(path).endswith(mirrors.filename + ".tmp") and mode == "rb":
+            go_on.wait(30)
+        return real(path, mode, *a, **k)
+
+    monkeypatch.setattr(lib, "open", held, raising=False)
+    return go_on
+
+
+def test_the_row_says_checking_while_the_whole_file_is_hashed(download_mirrors, monkeypatch):
+    mirrors = download_mirrors(countries=("us",))
+    go_on = _held_at_its_hash(monkeypatch, mirrors)
+    dl_id = _start(mirrors)
+    try:
+        assert wait_for(lambda: download_status(dl_id)["checking"], timeout=30), "the row never said checking"
+        row = download_status(dl_id)
+        assert row["downloaded_bytes"] == len(mirrors.body) and not row["done"]
+        assert not os.path.exists(os.path.join(_zim_dir(), mirrors.filename)), "installed before its hash"
+    finally:
+        go_on.set()
+    row = _finish(dl_id)
+    assert not row["checking"] and row["error"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_cancelling_while_the_whole_file_is_hashed_installs_nothing(download_mirrors, monkeypatch):
+    mirrors = download_mirrors(countries=("us",))
+    go_on = _held_at_its_hash(monkeypatch, mirrors)
+    dl_id = _start(mirrors)
+    try:
+        assert wait_for(lambda: download_status(dl_id)["checking"], timeout=30), "the row never said checking"
+        lib._cancel_download(dl_id)
+    finally:
+        go_on.set()
+    assert _finish(dl_id)["error"] == "Cancelled"
+    assert not os.path.exists(os.path.join(_zim_dir(), mirrors.filename))
+
+
+def _zim_dir():
+    import zimi.server as srv
+
+    return srv.ZIM_DIR

@@ -148,12 +148,14 @@ class Mirror(NamedTuple):
 
 class Download(NamedTuple):
     """What a download needs from the metalink: where to fetch the file from,
-    and the checksum of each piece (empty when the metalink publishes none)."""
+    the checksum of each piece (empty when the metalink publishes none), and
+    the whole file's sha-256 (lower-case hex), when it publishes one."""
 
     mirrors: list
     piece_length: int | None
     piece_hashes: list
     size: int | None = None  # the file's length in bytes, when published
+    sha256: str | None = None  # the whole file's, checked once it is all here
 
 
 def _number(text: str, default):
@@ -161,6 +163,16 @@ def _number(text: str, default):
     int() can read (not decimal digits, or absurdly long)."""
     text = text.strip()
     return int(text) if text.isdecimal() and len(text) <= 18 else default
+
+
+def _whole_file_sha256(file_block: str) -> str | None:
+    """The whole-file sha-256 a metalink's <file> block publishes, or None.
+    It sits outside <pieces>, like the torrent rebuild's whole-file hashes."""
+    outside = _PIECES.sub("", file_block)
+    for kind, digest in _HASH.findall(outside):
+        if kind.lower() == "sha-256" and len(digest) == 64:
+            return digest.lower()
+    return None
 
 
 def read_download(xml: str) -> Download | None:
@@ -194,12 +206,13 @@ def read_download(xml: str) -> Download | None:
         mirrors = [m for m in mirrors if not (m.url in seen or seen.add(m.url))]
         size = _SIZE.search(file_block.group(0))
         size = _number(size.group(1), None) if size else None
+        sha256 = _whole_file_sha256(file_block.group(0))
         pieces = _PIECES.search(xml)
         piece_length = _number(pieces.group(1), None) if pieces else None
         if piece_length is None:
-            return Download(mirrors, None, [], size)
+            return Download(mirrors, None, [], size, sha256)
         return Download(
-            mirrors, piece_length, _PIECE_HASH.findall(pieces.group(2)), size
+            mirrors, piece_length, _PIECE_HASH.findall(pieces.group(2)), size, sha256
         )
     except TypeError:  # not text at all
         return None

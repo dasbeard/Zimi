@@ -224,8 +224,10 @@ class FakeMirror:
         self.server.server_close()
 
 
-def make_meta4(filename, body, mirrors, piece=PIECE, with_pieces=True, with_size=True):
-    """A Kiwix-shaped .meta4 listing `mirrors` in order, priority 1..n."""
+def make_meta4(filename, body, mirrors, piece=PIECE, with_pieces=True, with_size=True, sha256=None, with_sha256=True):
+    """A Kiwix-shaped .meta4 listing `mirrors` in order, priority 1..n, with
+    the whole file's sha-256 (`sha256` in its place, none without
+    `with_sha256`)."""
     urls = "\n".join(
         f'    <url location="{m.country}" priority="{i}">{m.url}</url>'
         for i, m in enumerate(mirrors, 1)
@@ -243,8 +245,8 @@ def make_meta4(filename, body, mirrors, piece=PIECE, with_pieces=True, with_size
         "  <publisher><name>Kiwix project</name><url>https://kiwix.org</url></publisher>\n"
         f'  <file name="{filename}">\n'
         + (f"    <size>{len(body)}</size>\n" if with_size else "")
-        + f'    <hash type="sha-256">{hashlib.sha256(body).hexdigest()}</hash>\n'
-        f"{pieces}{urls}\n"
+        + (f'    <hash type="sha-256">{sha256 or hashlib.sha256(body).hexdigest()}</hash>\n' if with_sha256 else "")
+        + f"{pieces}{urls}\n"
         "  </file>\n"
         "</metalink>\n"
     ).encode()

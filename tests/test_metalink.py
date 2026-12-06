@@ -388,3 +388,40 @@ def test_the_files_size_comes_with_its_download_mirrors():
 def test_a_metalink_without_a_size_says_so():
     download = read_download(META4.replace("<size>236789540</size>", ""))
     assert download is not None and download.size is None
+
+
+_SAMPLE_SHA256 = "7217481d1d05f6dd82d0e4c8d69c834c884596960fff9da3f12aa7932f8b08e2"
+
+
+def test_the_whole_file_sha256_comes_with_the_download():
+    assert read_download(META4).sha256 == _SAMPLE_SHA256
+
+
+def test_a_whole_file_sha256_written_in_capitals_reads_the_same():
+    xml = META4.replace(_SAMPLE_SHA256, _SAMPLE_SHA256.upper())
+    assert read_download(xml).sha256 == _SAMPLE_SHA256
+
+
+def test_a_metalink_without_pieces_still_has_its_whole_file_sha256():
+    start, end = META4.index("<pieces"), META4.index("</pieces>") + len("</pieces>")
+    assert read_download(META4[:start] + META4[end:]).sha256 == _SAMPLE_SHA256
+
+
+@pytest.mark.parametrize(
+    "published, why",
+    [
+        ("", "none published"),
+        (f'<hash type="sha-256">{_SAMPLE_SHA256[:40]}</hash>', "too short to be one"),
+    ],
+)
+def test_without_a_whole_file_sha256_there_is_none_to_check(published, why):
+    xml = META4.replace(f'<hash type="sha-256">{_SAMPLE_SHA256}</hash>', published)
+    assert read_download(xml).sha256 is None, why
+
+
+def test_a_whole_file_sha256_outside_the_file_is_not_the_files():
+    # Only the <file> block describes the file.
+    xml = META4.replace(f'<hash type="sha-256">{_SAMPLE_SHA256}</hash>', "").replace(
+        "</metalink>", f'<hash type="sha-256">{_SAMPLE_SHA256}</hash></metalink>'
+    )
+    assert read_download(xml).sha256 is None

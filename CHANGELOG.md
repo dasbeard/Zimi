@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - A file size a LAN peer advertises that is not a size in bytes counts as unknown, so the download from that peer starts and downloads.json still reads at the next start.
 - A paused download stays paused after a restart, and asks nothing of any server until it is resumed.
 - Cancelling a download deletes its partial file (`.zim.tmp`), unless the same file was downloaded again meanwhile.
+- A finished download is checked against the whole-file sha-256 its .meta4 publishes before it is installed (the row says checking): a file that does not match has every piece checked again and the bad ones fetched again, and fails with a generic error if it still does not match.
 
 ## [1.15.7]
 
