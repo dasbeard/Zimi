@@ -94,6 +94,10 @@ class OfflinePeerPullTests(unittest.TestCase):
         cls._saved_zim_dir = _srv.ZIM_DIR
         _srv.ZIM_DIR = cls._dl_dir.name
         lib._srv.ZIM_DIR = cls._dl_dir.name
+        # Its pending downloads file, history and activity journal: never
+        # the default data directory (/zims/.zimi).
+        cls._saved_data_dir = _srv.ZIMI_DATA_DIR
+        _srv.ZIMI_DATA_DIR = cls._dl_dir.name
 
     @classmethod
     def tearDownClass(cls):
@@ -102,6 +106,7 @@ class OfflinePeerPullTests(unittest.TestCase):
         _srv._zim_files_cache = cls._saved_cache
         _srv.ZIM_DIR = cls._saved_zim_dir
         lib._srv.ZIM_DIR = cls._saved_zim_dir
+        _srv.ZIMI_DATA_DIR = cls._saved_data_dir
         cls._seed_dir.cleanup()
         cls._dl_dir.cleanup()
 
@@ -208,6 +213,10 @@ class PeerRedirectRefusalTests(unittest.TestCase):
         cls._saved_zim_dir = _srv.ZIM_DIR
         _srv.ZIM_DIR = cls._dl_dir.name
         lib._srv.ZIM_DIR = cls._dl_dir.name
+        # Its pending downloads file, history and activity journal: never
+        # the default data directory (/zims/.zimi).
+        cls._saved_data_dir = _srv.ZIMI_DATA_DIR
+        _srv.ZIMI_DATA_DIR = cls._dl_dir.name
 
     @classmethod
     def tearDownClass(cls):
@@ -215,6 +224,7 @@ class PeerRedirectRefusalTests(unittest.TestCase):
         cls._server.server_close()
         _srv.ZIM_DIR = cls._saved_zim_dir
         lib._srv.ZIM_DIR = cls._saved_zim_dir
+        _srv.ZIMI_DATA_DIR = cls._saved_data_dir
         cls._dl_dir.cleanup()
 
     def test_peer_download_refuses_redirect(self):

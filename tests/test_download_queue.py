@@ -25,6 +25,10 @@ import zimi.server as server  # noqa: E402
 def _reset_library_state(tmp_path, monkeypatch):
     """Reset queue + active state and stub out file-system pre-checks each test."""
     monkeypatch.setattr(server, "ZIM_DIR", str(tmp_path))
+    # Its pending downloads file, history and activity journal too: never
+    # the default data directory (/zims/.zimi).
+    os.makedirs(str(tmp_path / "data"), exist_ok=True)
+    monkeypatch.setattr(server, "ZIMI_DATA_DIR", str(tmp_path / "data"))
     # The queue is under test, not this machine's free disk: a 10 GB test
     # download is refused on a laptop with 11 GB left. A roomy disk here;
     # the disk-space tests below set their own.

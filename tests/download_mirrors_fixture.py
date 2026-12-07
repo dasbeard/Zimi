@@ -327,6 +327,7 @@ def download_mirrors(monkeypatch, tmp_path):
     monkeypatch.setattr(srv, "ZIMI_MANAGE", True, raising=False)
 
     before = set(lib._active_downloads)
+    threads_before = set(threading.enumerate())
     sets = []
 
     def factory(countries=("us", "nl", "fr"), body=None, filename="mirrortest_2026-01.zim", same_mirrors_as=None):
@@ -347,6 +348,12 @@ def download_mirrors(monkeypatch, tmp_path):
         for d in set(lib._active_downloads) - before
     ):
         time.sleep(0.05)
+    # A download thread still ending (it saves the pending downloads last)
+    # ends before ZIM_DIR and the data directory go back to the defaults,
+    # so nothing it writes lands outside this test's directories.
+    for t in set(threading.enumerate()) - threads_before:
+        if "_download_thread" in t.name:
+            t.join(30)
     for dl_id in set(lib._active_downloads) - before:
         lib._active_downloads.pop(dl_id, None)
     for ms in sets:
