@@ -22,7 +22,7 @@ from zimi.http import ZimHandler
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from download_mirrors_fixture import manage_post, wait_for  # noqa: E402
+from download_mirrors_fixture import download_threads_end, manage_post, wait_for  # noqa: E402
 
 _BODY = bytes(range(256)) * 512  # 128 KiB
 
@@ -328,18 +328,10 @@ def test_the_row_of_a_peer_download_shows_the_size_the_peer_advertised_before_it
         answer.set()
         # Its thread saves the pending downloads last: it ends before
         # ZIM_DIR and the data directory go back to the defaults.
-        _download_threads_end(before)
+        download_threads_end(before)
         server.shutdown()
         server.server_close()
         _srv._active_downloads.pop(dl_id, None)
-
-
-def _download_threads_end(before):
-    """Wait for every download thread started since `before` (a set of
-    threads) to end, so none saves anything after the test's directories go."""
-    for t in set(threading.enumerate()) - before:
-        if "_download_thread" in t.name:
-            t.join(30)
 
 
 def test_a_peer_download_paused_before_a_restart_asks_the_peer_nothing_until_resumed(tmp_path, monkeypatch):
@@ -401,7 +393,7 @@ def test_a_peer_download_paused_before_a_restart_asks_the_peer_nothing_until_res
     finally:
         if dl_id:
             lib._active_downloads[dl_id]["cancelled"] = True
-        _download_threads_end(before)
+        download_threads_end(before)
         server.shutdown()
         server.server_close()
         lib._active_downloads.pop(dl_id, None)

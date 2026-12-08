@@ -104,7 +104,6 @@ def test_a_download_paused_before_a_restart_is_shown_paused_and_asks_for_nothing
     assert _saved_record(mirrors.filename).get("paused") is True
 
 
-
 def test_a_download_paused_before_a_restart_shows_how_much_of_it_is_here(download_mirrors):
     # The partial is 3 pieces of a file of 7 and a half: 40%, as /manage/downloads says.
     mirrors = download_mirrors(countries=("us",))
@@ -123,6 +122,7 @@ def test_a_download_paused_before_a_restart_with_nothing_here_yet_shows_nothing_
     (dl_id,) = [i for i, d in lib._active_downloads.items() if d["filename"] == mirrors.filename]
     row = download_status(dl_id)
     assert (row["paused"], row["downloaded_bytes"]) == (True, 0)
+
 
 def test_resuming_a_download_paused_before_a_restart_goes_on_from_its_partial(download_mirrors):
     mirrors = download_mirrors(countries=("us",))

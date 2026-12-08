@@ -282,6 +282,14 @@ class MirrorSet:
             m.close()
 
 
+def download_threads_end(before):
+    """Wait for every download thread started since `before` (a set of
+    threads) to end, so none saves anything after the test's directories go."""
+    for t in set(threading.enumerate()) - before:
+        if "_download_thread" in t.name:
+            t.join(30)
+
+
 @pytest.fixture
 def download_mirrors(monkeypatch, tmp_path):
     """Start fake download mirrors and point the download engine at them.
@@ -351,9 +359,7 @@ def download_mirrors(monkeypatch, tmp_path):
     # A download thread still ending (it saves the pending downloads last)
     # ends before ZIM_DIR and the data directory go back to the defaults,
     # so nothing it writes lands outside this test's directories.
-    for t in set(threading.enumerate()) - threads_before:
-        if "_download_thread" in t.name:
-            t.join(30)
+    download_threads_end(threads_before)
     for dl_id in set(lib._active_downloads) - before:
         lib._active_downloads.pop(dl_id, None)
     for ms in sets:

@@ -455,7 +455,6 @@ def test_only_the_last_three_copies_are_kept(tmp_path, monkeypatch):
     assert [(data / c).read_bytes() for c in _copies(data)] == [b"not json 1", b"not json 2", b"not json 3"]
 
 
-
 def test_a_directory_copy_with_something_in_it_is_kept_beyond_the_last_three(tmp_path, monkeypatch):
     # What is in a directory is not Zimi's to delete: only an empty one goes.
     import zimi.library as lib
@@ -471,6 +470,7 @@ def test_a_directory_copy_with_something_in_it_is_kept_beyond_the_last_three(tmp
     oldest = _copies(data)[0]
     assert len(_copies(data)) == 4
     assert (data / oldest / "kept by hand").read_bytes() == b"mine"
+
 
 def test_copies_set_aside_in_the_same_second_each_keep_their_own(tmp_path, monkeypatch):
     import zimi.library as lib
@@ -607,7 +607,6 @@ def test_the_seven_days_count_from_when_the_file_was_set_aside(tmp_path, monkeyp
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
 
 
-
 def test_a_copy_dated_in_the_future_keeps_every_partial_no_longer_than_seven_days_from_now(tmp_path, monkeypatch):
     # Named a year from now (a clock that was wrong when it was set aside):
     # it counts as set aside when Zimi first finds it.
@@ -622,6 +621,7 @@ def test_a_copy_dated_in_the_future_keeps_every_partial_no_longer_than_seven_day
     now[0] = start + 7 * 86400 + 1
     protected, orphaned = lib.classify_partials()
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
 
 def test_a_copy_deleted_as_one_of_more_than_three_keeps_nothing(tmp_path, monkeypatch):
     import zimi.library as lib
