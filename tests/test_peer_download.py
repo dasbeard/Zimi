@@ -8,6 +8,7 @@ the transport — only peer *discovery* is stubbed.
 """
 
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -18,6 +19,10 @@ from unittest.mock import patch
 import zimi.library as lib
 import zimi.server as _srv
 from zimi.http import ZimHandler
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from download_mirrors_fixture import manage_post, wait_for  # noqa: E402
 
 _BODY = bytes(range(256)) * 512  # 128 KiB
 
@@ -323,3 +328,76 @@ def test_the_row_of_a_peer_download_shows_the_size_the_peer_advertised_before_it
         server.shutdown()
         server.server_close()
         _srv._active_downloads.pop(dl_id, None)
+
+
+def _download_threads_end(before):
+    """Wait for every download thread started since `before` (a set of
+    threads) to end, so none saves anything after the test's directories go."""
+    for t in set(threading.enumerate()) - before:
+        if "_download_thread" in t.name:
+            t.join(30)
+
+
+def test_a_peer_download_paused_before_a_restart_asks_the_peer_nothing_until_resumed(tmp_path, monkeypatch):
+    """Its size unknown, it does not ask the peer's /list for it either: the
+    size comes with the file, once it is resumed."""
+    import json
+
+    import zimi.p2p_discovery as disc
+    from zimi import p2p
+
+    asked = []
+
+    class _Peer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            if self.path == "/list":
+                body = json.dumps([{"file": "pausedpeer_2026-01.zim", "size_bytes": len(_BODY)}]).encode()
+            else:
+                body = _BODY
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Peer)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(_srv, "ZIM_DIR", str(tmp_path))
+    monkeypatch.setattr(_srv, "ZIMI_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(_srv, "ZIMI_MANAGE", True, raising=False)
+    monkeypatch.setattr(p2p, "get_backend", lambda *a, **k: None)
+    monkeypatch.setattr(disc, "is_share_enabled", lambda: True)
+    monkeypatch.setattr(disc, "_peer_list_cache", {})
+    monkeypatch.setitem(
+        disc._peers,
+        "paused._zimi._tcp.local.",
+        {"name": "paused", "host": "127.0.0.1", "port": server.server_address[1], "last_seen": time.time()},
+    )
+    monkeypatch.setattr(lib, "_post_download_finalize", lambda dl: None)
+    monkeypatch.setattr(lib._srv, "open_archive", lambda path: object())
+    with open(os.path.join(str(tmp_path), "downloads.json"), "w") as f:
+        json.dump({"pending": [{"url": "", "filename": "pausedpeer_2026-01.zim", "source": "peer",
+                                "peer_name": "paused", "paused": True}]}, f)
+    before = set(threading.enumerate())
+    dl_id = None
+    try:
+        assert lib.resume_pending_downloads() == 1
+        (dl_id,) = [i for i, d in lib._active_downloads.items() if d["filename"] == "pausedpeer_2026-01.zim"]
+        time.sleep(1)
+        assert asked == []
+        manage_post("/manage/resume", id=dl_id)
+        assert wait_for(lambda: lib._active_downloads[dl_id].get("done"), timeout=15)
+        row = next(r for r in lib._get_downloads() if r["id"] == dl_id)
+        assert row["error"] is None and row["total_bytes"] == len(_BODY)
+        assert asked == ["/dl/pausedpeer_2026-01.zim"]
+    finally:
+        if dl_id:
+            lib._active_downloads[dl_id]["cancelled"] = True
+        _download_threads_end(before)
+        server.shutdown()
+        server.server_close()
+        lib._active_downloads.pop(dl_id, None)

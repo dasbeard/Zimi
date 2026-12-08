@@ -5929,8 +5929,11 @@ def _start_peer_download(peer_name, filename, size_bytes=None, actor=None):
 
     # Prefer the size the peer advertises (queue ordering + truncation check).
     # The peer's list is not Zimi's to vouch for: a size that is not a size
-    # in bytes counts as unknown.
-    if size_bytes is None:
+    # in bytes counts as unknown. A download a restart resumes paused asks
+    # the peer nothing: its size comes with the file, once it is resumed.
+    with _download_lock:
+        paused = filename in _resuming_paused
+    if size_bytes is None and not paused:
         for z in _disc.fetch_peer_list(peer_name) or []:
             if z.get("file") == filename:
                 size_bytes = _size_or_unknown(z.get("size_bytes"))
