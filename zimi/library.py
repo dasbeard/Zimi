@@ -1685,8 +1685,8 @@ def _read_pending_downloads(at_startup=False):
             if clean:
                 # Read at startup, with a list saved beside it.
                 _pending_file = _PENDING
-                records = _take_in_beside(loaded.records)
-                _write_pending_downloads(also=records)
+                records, beside = _take_in_beside(loaded.records)
+                _settle_beside(beside, records, _write_pending_downloads(also=records))
                 return records
             return _set_aside(path, loaded, at_startup)
 
@@ -1770,12 +1770,16 @@ def _set_aside(path, loaded, at_startup):
     data = _srv.ZIMI_DATA_DIR
     kind = loaded.kind
     records = list(loaded.records)
+    taken = None
     if at_startup and kind == _READ:
-        records = _take_in_beside(records)
+        records, taken = _take_in_beside(records)
     copy = None
     if kind != _MISSING:
         copy, _err = _move_to_copy(path, loaded.filenames)
     moved = kind == _MISSING or copy is not None
+    if taken is not None and not moved:
+        # The list is saved to downloads.json.new itself.
+        _keep_beside_before_saving_over_it(taken, records)
     beside = None
     if at_startup and kind != _READ:
         on_beside = _load_pending(os.path.join(data, _BESIDE))
@@ -1785,6 +1789,8 @@ def _set_aside(path, loaded, at_startup):
     if kind == _MISSING and beside is None:
         return []
     written = _write_pending_downloads(also=records)
+    if taken is not None and moved:
+        _settle_beside(taken, records, written)
     # Its list now in downloads.json, the one beside it goes. (After startup
     # none is left beside a file Zimi saves to.)
     if moved and beside is not None and written:
@@ -1822,27 +1828,92 @@ def _take_in_beside(records):
     downloads.json.new beside it was saved by a run that could not read
     downloads.json, so it may list downloads that file does not. Those are
     added to `records` (for a download both list, downloads.json's record
-    goes), and the list beside it is set aside as a copy, so the partials it
-    names stay while the copy is kept. Says so once. Returns the records the
-    start goes by. Callers hold _download_lock."""
-    path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
-    beside = _load_pending(path)
+    goes). Returns (the records the start goes by, what is beside it: a
+    _Loaded, or None when nothing is). Once they are saved, _settle_beside
+    deals with the list beside it. Callers hold _download_lock."""
+    beside = _load_pending(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     if beside.kind == _MISSING:
-        return records
+        return records, None
     listed = {it.get("filename") for it in records}
     added = [it for it in beside.records if it.get("filename") not in listed]
-    copy, err = _move_to_copy(path, beside.filenames)
-    if copy is None:
-        log.warning(
-            "downloads.json.new adds %d pending download(s) to downloads.json, and could not be set aside (%s)",
-            len(added),
-            err,
-        )
+    return records + added, beside
+
+
+def _all_saved(beside, records):
+    """Whether every record of the list beside downloads.json (`beside`, a
+    _Loaded) is among `records`, as it is: a copy of it would keep nothing
+    more."""
+    return beside.kind == _READ and not beside.bad and all(it in records for it in beside.records)
+
+
+def _said_of_beside(beside, records):
+    """What the log says downloads.json.new adds to `records`."""
+    added = sum(1 for it in records if any(it is b for b in beside.records))
+    return "downloads.json.new adds %d pending download(s) to downloads.json" % added
+
+
+def _settle_beside(beside, records, written):
+    """Once the records the start goes by (`records`, with what the list
+    beside downloads.json adds) are saved to downloads.json (`written`:
+    whether they were), the list beside it (`beside`, from _take_in_beside;
+    None when there is none) goes: set aside as a copy, so the partials it
+    names stay while the copy is kept, or deleted when downloads.json lists
+    everything it does. One that cannot be moved is emptied, so a download
+    cancelled or finished this run does not come back from it. Until the
+    records are saved it stays as it is, for the next start. Says so once.
+    Callers hold _download_lock."""
+    if beside is None:
+        return
+    path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
+    said = _said_of_beside(beside, records)
+    if not written:
+        log.warning("%s, which could not be saved: it stays for the next start", said)
+        return
+    err = None
+    if _all_saved(beside, records):
+        try:
+            os.remove(path)
+        except OSError as e:
+            err = type(e).__name__
+        else:
+            said += ", and is deleted: downloads.json lists all it does"
     else:
-        log.warning(
-            "downloads.json.new adds %d pending download(s) to downloads.json, and is kept as %s", len(added), copy
-        )
-    return records + added
+        copy, err = _move_to_copy(path, beside.filenames)
+        if copy:
+            said += ", and is kept as %s" % copy
+    if err:
+        if _srv._atomic_write_json(path, {"pending": []}):
+            said += "; it could not be set aside (%s), so Zimi empties it" % err
+        else:
+            said += "; it could be neither set aside (%s) nor emptied, so the next start adds from it again" % err
+    log.warning(said)
+
+
+def _keep_beside_before_saving_over_it(beside, records):
+    """With downloads.json left in place, the records the start goes by
+    (`records`) are saved to downloads.json.new itself: unless they hold all
+    it lists, it is copied aside first (moved, when it cannot be read), so
+    the partials it names stay while the copy is kept. Says so once.
+    Callers hold _download_lock."""
+    data = _srv.ZIMI_DATA_DIR
+    path = os.path.join(data, _BESIDE)
+    said = _said_of_beside(beside, records)
+    if _all_saved(beside, records):
+        log.warning("%s, and is saved again with it", said)
+        return
+    copy = _new_copy_name(data)
+    try:
+        shutil.copyfile(path, os.path.join(data, copy))
+    except OSError:
+        copy, err = _move_to_copy(path, beside.filenames)
+    else:
+        _copy_set_aside(copy, beside.filenames)
+        _prune_copies(data)
+        err = None
+    if copy:
+        log.warning("%s, and is kept as %s", said, copy)
+    else:
+        log.warning("%s, and could not be kept as a copy (%s)", said, err)
 
 
 def _move_to_copy(path, filenames):

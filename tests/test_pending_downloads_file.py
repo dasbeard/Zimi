@@ -1137,9 +1137,77 @@ def test_the_list_saved_beside_counts_as_one_of_the_last_three_copies(tmp_path, 
     assert [(data / c).read_bytes() for c in _copies(data)] == [b"not json 2", b"not json 1", beside]
 
 
-def test_a_list_saved_beside_that_cannot_be_set_aside_still_adds_its_downloads(tmp_path, monkeypatch, caplog):
-    # It stays where it is (said once), and the next start adds what only it
-    # lists again: nothing is listed twice.
+def test_a_download_only_a_list_beside_that_cannot_be_set_aside_named_does_not_come_back_once_cancelled(
+    tmp_path, monkeypatch
+):
+    # downloads.json.new cannot be moved: once what only it lists is saved in
+    # downloads.json, it is emptied, so a download cancelled (or finished)
+    # this run does not come back from it at the next start.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    _a_list_saved_beside(data)
+    _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+    (c_id,) = [q["id"] for q in lib._download_queue if q["filename"] == "c_2026-01.zim"]
+    assert lib._cancel_download(c_id)[0] == "removed"
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
+    assert _saved_filenames(data) == ["b_2026-01.zim"]
+
+
+def _disk_full_for_the_pending_downloads(monkeypatch, name="downloads.json"):
+    """Saving downloads.json or downloads.json.new (or only the file called
+    `name`, when it is downloads.json.new) fails, as on a full disk (no room
+    for the temporary file the save writes first); returns a function that
+    frees the disk again."""
+    import tempfile
+
+    real_mkstemp = tempfile.mkstemp
+
+    def full(*args, prefix=None, **kwargs):
+        if (prefix or "").startswith(name + "."):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real_mkstemp(*args, prefix=prefix, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkstemp", full)
+    return lambda: monkeypatch.setattr(tempfile, "mkstemp", real_mkstemp)
+
+
+@pytest.mark.parametrize(
+    "listed, movable",
+    [
+        ([_other_record()], True),
+        ([_other_record(), _record(size_bytes="big")], True),
+        ([_other_record(), _record(size_bytes="big")], False),
+    ],
+    ids=["clean", "with a bad record", "with a bad record, and it cannot be set aside"],
+)
+def test_a_list_beside_stays_until_what_only_it_lists_is_saved(tmp_path, monkeypatch, listed, movable):
+    # The disk is full at the start that merges downloads.json.new in: the
+    # merged list cannot be saved, so the list beside it stays, and the next
+    # start still resumes what only it lists.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": listed}).encode())
+    _a_list_saved_beside(data)
+    if not movable:
+        _refuse_setting_aside(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")  # each waits, saved, for a run that may use the internet
+    free = _disk_full_for_the_pending_downloads(monkeypatch)
+    assert lib.resume_pending_downloads() == 0
+    free()
+    _restart(monkeypatch)
+    assert lib.resume_pending_downloads() == 0
+    saved = _saved_filenames(data, "downloads.json" if movable else "downloads.json.new")
+    assert sorted(saved) == ["b_2026-01.zim", "c_2026-01.zim"], "what only the list beside named was lost"
+
+
+def test_a_list_beside_that_cannot_be_set_aside_nor_emptied_stays_for_the_next_start(tmp_path, monkeypatch, caplog):
     import logging
 
     import zimi.library as lib
@@ -1147,16 +1215,57 @@ def test_a_list_saved_beside_that_cannot_be_set_aside_still_adds_its_downloads(t
     data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
     beside = _a_list_saved_beside(data)
     _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    _disk_full_for_the_pending_downloads(monkeypatch, "downloads.json.new")
     monkeypatch.setenv("ZIMI_OFFLINE", "1")
-    with caplog.at_level(logging.INFO, logger="zimi"):
+    with caplog.at_level(logging.WARNING, logger="zimi"):
         assert lib.resume_pending_downloads() == 0
     assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
     assert (data / "downloads.json.new").read_bytes() == beside
-    assert _copies(data) == []
-    assert len([r for r in caplog.records if "downloads.json.new" in r.getMessage()]) == 1, caplog.text
-    _restart(monkeypatch)
+    said = [r.getMessage() for r in caplog.records if r.getMessage().startswith("downloads.json.new")]
+    assert len(said) == 1 and "the next start adds from it again" in said[0], said
+
+
+def test_a_list_beside_that_downloads_json_now_holds_all_of_is_deleted_not_copied(tmp_path, monkeypatch):
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    (data / "downloads.json.new").write_text(json.dumps({"pending": [_c_record()]}), encoding="utf-8")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
     assert lib.resume_pending_downloads() == 0
     assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+    assert sorted(os.listdir(data)) == ["downloads.json"]
+
+
+def test_starts_saving_beside_a_file_that_cannot_be_set_aside_make_no_copy_of_their_own_list(tmp_path, monkeypatch):
+    # downloads.json lists a bad record and cannot be moved: each start saves
+    # its list to downloads.json.new again, and a copy of the list it saved
+    # itself would keep nothing more (and push real copies out of the last 3).
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    _refuse_setting_aside(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    for _ in range(3):
+        assert lib.resume_pending_downloads() == 0
+        _restart(monkeypatch)
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    assert _copies(data) == []
+
+
+def test_a_directory_beside_a_file_that_cannot_be_set_aside_is_moved_aside_for_the_list(tmp_path, monkeypatch):
+    # It cannot be copied: it is moved aside instead, so the list can be
+    # saved where it was.
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    (data / "downloads.json.new").mkdir()
+    _refuse_setting_aside(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    assert (data / _the_copy(data)).is_dir()
 
 
 def test_the_startup_sweep_saves_what_the_list_beside_adds_before_any_resume(tmp_path, monkeypatch):
