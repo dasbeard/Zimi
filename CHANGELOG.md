@@ -14,14 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Downloads start on the fastest Kiwix download mirror, and a running download can change download mirror, or lock one, without starting again.
 - Each piece of a download is checked against Kiwix's checksums: a bad piece is fetched again and its download mirror dropped, and a restart trusts the pieces it already checked.
 - Zimi remembers how fast each download mirror served it, so a download probes only the ones it has not measured in the last day, and Change mirror shows each speed with its age.
-- Zimi starts even when its saved list of pending downloads (downloads.json) is corrupt or cannot be read: a record in a shape Zimi never saves is dropped on its own and the others resume, a file it cannot read is moved aside as downloads.json.corrupt-<UTC time> (the last 3 are kept) and a fresh one written, or downloads.json.new when the move fails (a later start goes by it only while downloads.json is missing or still cannot be read, and deletes it once downloads.json can be read), and a copy keeps the partial downloads it names, or every partial for 7 days when Zimi cannot parse it.
-- `/manage/download` and `/manage/download-batch` answer 400 for a size that is not a whole number of bytes, and a saved size that is not one counts as unknown, so the download resumes from its partial.
-- A file size a LAN peer advertises that is not a size in bytes counts as unknown, so the download from that peer starts and downloads.json still reads at the next start.
-- A paused download stays paused after a restart, and asks nothing of any server until it is resumed.
-- Cancelling a download deletes its partial file (`.zim.tmp`), unless the same file was downloaded again meanwhile.
-- A finished download is checked against the whole-file sha-256 its .meta4 publishes before it is installed (the row says checking): a file that does not match has every piece checked again and the bad ones fetched again, and fails with a generic error if it still does not match.
-- A download's row in `/manage/downloads` gives the file's size in `total_bytes` as soon as it is known, so a LAN peer download shows the size the peer advertised before the peer answers.
-- A download's row shows its speed in the language's own unit and digits (Arabic م.ب/ث, French Mo/s, Russian МБ/с), as the Change mirror menu does, and under 0.1 MB/s in KB/s.
+- Zimi starts whatever state its list of pending downloads (downloads.json) is in: a bad record is dropped on its own, and a file it cannot read is kept as downloads.json.corrupt-<UTC time> (the last 3), with the partial downloads it names.
+- `/manage/download` and `/manage/download-batch` answer 400 for a size that is not a whole number of bytes, instead of failing with an error 500.
+- A paused download stays paused after a restart and asks nothing of any server until it is resumed, and cancelling a download deletes its partial file (`.zim.tmp`).
+- A finished download is checked against the whole-file sha-256 its .meta4 publishes before it is installed, and a file that does not match has its bad pieces fetched again.
+- A download's row shows the file's size as soon as it is known (a LAN peer's advertised size too), and its speed in the language's own unit, as the Change mirror menu does.
 
 ## [1.15.7]
 
