@@ -868,6 +868,46 @@ def test_a_file_whose_mending_finds_no_source_keeps_its_partial_and_retry_finish
     assert us.requests == [f"bytes={PIECE}-"], us.requests
 
 
+def _ended_by_a_mending_outage(download_mirrors, monkeypatch):
+    """A download whose mending finds no source (as above), ended; its
+    mirrors and its row."""
+    mirrors = download_mirrors(countries=("us",))
+    partial = _a_partial_damaged_inside_its_verified_bytes(mirrors.body)
+    _sources_fail_once_it_is_hashed(monkeypatch, mirrors)
+    return mirrors, _finish(restart_with_partial(mirrors, partial, verified_bytes=3 * PIECE))
+
+
+def test_a_mending_outage_is_logged_as_a_passing_failure_without_a_traceback(download_mirrors, monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.INFO, logger="zimi"):
+        mirrors, row = _ended_by_a_mending_outage(download_mirrors, monkeypatch)
+    assert row["error"] == "Download failed"
+    said = [r for r in caplog.records if mirrors.filename in r.getMessage() and r.levelno >= logging.WARNING]
+    assert said, caplog.text
+    assert [r.levelno for r in said if "failed" in r.getMessage()] == [logging.WARNING], caplog.text
+    assert not [r for r in said if r.exc_info], "a passing outage was logged with a traceback"
+
+
+def test_a_failure_that_is_not_an_outage_keeps_its_traceback_in_the_log(download_mirrors, caplog):
+    import logging
+
+    mirrors = download_mirrors(countries=("us",))
+    mirrors.set_meta4(sha256="0" * 64)
+    with caplog.at_level(logging.INFO, logger="zimi"):
+        row = _finish(_start(mirrors))
+    assert row["error"] == "Download failed"
+    assert [r for r in caplog.records if r.levelno == logging.ERROR and r.exc_info], caplog.text
+
+
+def test_after_a_mending_outage_the_row_shows_the_partial_kept(download_mirrors, monkeypatch):
+    import zimi.server as srv
+
+    mirrors, row = _ended_by_a_mending_outage(download_mirrors, monkeypatch)
+    assert os.path.getsize(os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp")) == PIECE
+    assert row["downloaded_bytes"] == PIECE, row
+
+
 def _held_at_its_hash(monkeypatch, mirrors):
     """Hold the download of `mirrors` as it opens its finished file to hash it
     (no other read of a fresh download opens it), until the returned Event is

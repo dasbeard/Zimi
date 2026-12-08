@@ -4579,6 +4579,11 @@ def _sha256_of(dl, path):
         dl["checking"] = False
 
 
+class _MendingOutage(ConnectionError):
+    """No source answered while a file that did not match its sha-256 was
+    fetched again (_whole_file_matches): a passing outage."""
+
+
 def _whole_file_matches(dl, tmp_dest):
     """Whether the downloaded file matches the whole-file sha-256 its .meta4
     publishes (True when it publishes none). One more full read of the file.
@@ -4587,9 +4592,9 @@ def _whole_file_matches(dl, tmp_dest):
     restart trusted too), and is fetched again from the first bad piece on;
     then it is hashed again. False when it still does not match, or no
     piece is bad to fetch again; None when cancelled meanwhile. When no
-    source answers for the fetch again, raises ConnectionError: a passing
+    source answers for the fetch again, raises _MendingOutage: a passing
     outage, so the partial, good up to its first bad piece, is kept for
-    Retry to go on from."""
+    Retry to go on from, and the row shows what it holds."""
     want = getattr(dl.get("_metalink"), "sha256", None)
     if not want:
         return True
@@ -4617,7 +4622,8 @@ def _whole_file_matches(dl, tmp_dest):
         if ok:
             break
     else:
-        raise ConnectionError("no source answered to mend the file")
+        dl["downloaded_bytes"] = os.path.getsize(tmp_dest)
+        raise _MendingOutage("no source answered to mend the file")
     got = _sha256_of(dl, tmp_dest)
     return None if got is None else got == want
 
@@ -5599,9 +5605,10 @@ def _download_thread(dl):
             except OSError:
                 pass
         dl["done"] = True
-        log.error(
-            "Download thread exception for %s: %s", dl["filename"], e, exc_info=True
-        )
+        if isinstance(e, _MendingOutage):
+            log.warning("Download failed for now: %s (%s); its partial is kept for Retry", dl["filename"], e)
+        else:
+            log.error("Download thread exception for %s: %s", dl["filename"], e, exc_info=True)
         dl["error"] = "Download failed"
         if not dl.get("cancelled"):
             # dl["error"], not str(e): the exception can name a local path and
