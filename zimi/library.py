@@ -6184,7 +6184,8 @@ def _get_downloads():
     """Get status of all active/queued/completed downloads.
 
     Queued items get `queued: True` and zero-progress fields so the UI can
-    render them as pending. They keep their position in the list (active
+    render them as pending (one a restart resumed paused shows the partial
+    it goes on from). They keep their position in the list (active
     first, queued after — both sorted by id ascending).
     """
     results = []
@@ -6239,6 +6240,9 @@ def _get_downloads():
             if done and (time.time() - dl["started"]) > 3600:
                 to_remove.append(dl_id)
         for dl in _download_queue:
+            # A download a restart resumed paused shows the partial it goes on from.
+            total = dl.get("size_bytes") or 0
+            downloaded = dl.get("downloaded_bytes", 0)
             results.append(
                 {
                     "id": dl["id"],
@@ -6250,9 +6254,9 @@ def _get_downloads():
                     "mirror_locked": False,
                     "probing": False,
                     "size_bytes": 0,
-                    "total_bytes": dl.get("size_bytes") or 0,
-                    "downloaded_bytes": 0,
-                    "percent": 0,
+                    "total_bytes": total,
+                    "downloaded_bytes": downloaded,
+                    "percent": min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0,
                     "done": False,
                     "error": None,
                     "elapsed": round(time.time() - dl["started"], 1),

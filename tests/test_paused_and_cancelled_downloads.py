@@ -114,6 +114,23 @@ def test_a_download_paused_before_a_restart_shows_how_much_of_it_is_here(downloa
     assert (row["downloaded_bytes"], row["total_bytes"], row["percent"]) == (3 * PIECE, 7 * PIECE + PIECE // 2, 40.0)
 
 
+def test_a_download_paused_before_a_restart_and_queued_shows_how_much_of_it_is_here(download_mirrors, monkeypatch):
+    # More downloads were paused than run at once: this one waits in the
+    # queue, and its row still shows the 3 pieces of 7 and a half it has.
+    mirrors = download_mirrors(countries=("us",))
+    monkeypatch.setattr(lib, "_max_concurrent", lambda: 0)
+    monkeypatch.setattr(lib, "_download_queue", [])  # this test's own: it stays queued
+    with open(_zim_dir_file(mirrors.filename + ".tmp"), "wb") as f:
+        f.write(mirrors.body[: 3 * PIECE])
+    record = {"url": mirrors.meta4_url, "filename": mirrors.filename, "size_bytes": len(mirrors.body), "paused": True}
+    with open(lib._pending_downloads_path(), "w", encoding="utf-8") as f:
+        json.dump({"pending": [record]}, f)
+    assert lib.resume_pending_downloads() == 1
+    (row,) = [r for r in lib._get_downloads() if r["filename"] == mirrors.filename]
+    assert row["queued"] is True
+    assert (row["downloaded_bytes"], row["total_bytes"], row["percent"]) == (3 * PIECE, 7 * PIECE + PIECE // 2, 40.0)
+
+
 def test_a_download_paused_before_a_restart_with_nothing_here_yet_shows_nothing_yet(download_mirrors):
     mirrors = download_mirrors(countries=("us",))
     with open(lib._pending_downloads_path(), "w", encoding="utf-8") as f:
