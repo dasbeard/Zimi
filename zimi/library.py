@@ -1664,10 +1664,9 @@ def _read_pending_downloads(at_startup=False):
         # Read and parse without the download lock: the disk-usage request
         # path comes here, and downloads must not wait for a disk read.
         loaded = _load_pending(path)
-        if loaded.kind == "read" and not loaded.bad:
+        clean = loaded.kind == "read" and not loaded.bad
+        if clean and not (at_startup and os.path.lexists(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))):
             _pending_file = _PENDING
-            if at_startup:
-                _drop_beside()
             return loaded.records
         if loaded.kind == "missing" and not at_startup:
             return []
@@ -1677,6 +1676,12 @@ def _read_pending_downloads(at_startup=False):
         with _download_lock:  # no save lands between this check and the move
             if _identity(_stat(path)) != _identity(loaded.seen):
                 continue  # a save replaced it meanwhile, or another reader set it aside: read again
+            if clean:
+                # Read at startup, with a list saved beside it.
+                _pending_file = _PENDING
+                records = _take_in_beside(loaded.records)
+                _write_pending_downloads(also=records)
+                return records
             return _set_aside(path, loaded, at_startup)
 
 
@@ -1747,11 +1752,14 @@ def _set_aside(path, loaded, at_startup):
     parsed or cannot be read), a readable downloads.json.new (saved by a run
     that could not set the file aside) is what the start goes by: it then
     takes downloads.json's place when it can. A downloads.json Zimi can read
-    is what the start goes by, whatever is beside it (_drop_beside)."""
+    is what the start goes by, with what only the list beside it names added
+    (_take_in_beside)."""
     global _pending_file
     data = _srv.ZIMI_DATA_DIR
     kind = loaded.kind
     records = loaded.records
+    if at_startup and kind == "read":
+        records = _take_in_beside(records)
     copy = None
     if kind != "missing":
         copy = _new_copy_name(data)
@@ -1772,9 +1780,9 @@ def _set_aside(path, loaded, at_startup):
     if kind == "missing" and beside is None:
         return []
     written = _write_pending_downloads(also=records)
-    # A readable file is the list: the one beside it is out of date. (After
-    # startup none is left beside a file Zimi saves to.)
-    if moved and (beside is not None or kind == "read") and written:
+    # Its list now in downloads.json, the one beside it goes. (After startup
+    # none is left beside a file Zimi saves to.)
+    if moved and beside is not None and written:
         _drop_beside()
     if kind == "missing":
         log.warning("downloads.json is missing: Zimi resumes from downloads.json.new")
@@ -1794,13 +1802,47 @@ def _set_aside(path, loaded, at_startup):
 
 
 def _drop_beside():
-    """Delete downloads.json.new: at startup, once downloads.json is the list
-    again (it can be read, or the list beside it has taken its place), the
-    one beside it is out of date, and a later start must never go by it."""
+    """Delete downloads.json.new, at startup, once its list has taken
+    downloads.json's place: a later start must never go by it."""
     try:
         os.remove(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
-    except OSError:
-        pass
+    except OSError as e:
+        log.warning("downloads.json.new, now saved as downloads.json, could not be deleted (%s)", type(e).__name__)
+    else:
+        log.info("downloads.json.new is deleted: its list is saved as downloads.json")
+
+
+def _take_in_beside(records):
+    """At startup, with downloads.json read (`records`, its good records): a
+    downloads.json.new beside it was saved by a run that could not read
+    downloads.json, so it may list downloads that file does not. Those are
+    added to `records` (for a download both list, downloads.json's record
+    goes), and the list beside it is set aside as a copy, so the partials it
+    names stay while the copy is kept. Says so once. Returns the records the
+    start goes by. Callers hold _download_lock."""
+    data = _srv.ZIMI_DATA_DIR
+    path = os.path.join(data, _BESIDE)
+    beside = _load_pending(path)
+    if beside.kind == "missing":
+        return records
+    listed = {it.get("filename") for it in records}
+    added = [it for it in beside.records if it.get("filename") not in listed]
+    copy = _new_copy_name(data)
+    try:
+        os.replace(path, os.path.join(data, copy))
+    except OSError as e:
+        log.warning(
+            "downloads.json.new adds %d pending download(s) to downloads.json, and could not be set aside (%s)",
+            len(added),
+            type(e).__name__,
+        )
+    else:
+        _copy_set_aside(copy, beside.filenames)
+        _prune_copies(data)
+        log.warning(
+            "downloads.json.new adds %d pending download(s) to downloads.json, and is kept as %s", len(added), copy
+        )
+    return records + added
 
 
 def _new_copy_name(data):

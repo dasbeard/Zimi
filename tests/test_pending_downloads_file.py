@@ -361,13 +361,13 @@ def _os_error(code):
     return lambda path: OSError(code, os.strerror(code), str(path))
 
 
-def _refuse_setting_aside(monkeypatch):
-    """Moving downloads.json anywhere fails (as when another program has it
-    open on Windows); every other move works."""
+def _refuse_setting_aside(monkeypatch, name="downloads.json"):
+    """Moving downloads.json (or the file called `name`) anywhere fails (as
+    when another program has it open on Windows); every other move works."""
     real_replace = os.replace
 
     def refusing_replace(src, dst, *args, **kwargs):
-        if os.path.basename(os.fspath(src)) == "downloads.json":
+        if os.path.basename(os.fspath(src)) == name:
             raise PermissionError(13, "Permission denied", os.fspath(src))
         return real_replace(src, dst, *args, **kwargs)
 
@@ -985,17 +985,22 @@ def test_a_directory_found_at_the_file_later_in_the_run_is_set_aside(tmp_path, m
     shutil.rmtree(data / _the_copy(data))
 
 
-def test_a_list_saved_beside_a_file_since_removed_takes_its_place(tmp_path, monkeypatch):
+def test_a_list_saved_beside_a_file_since_removed_takes_its_place(tmp_path, monkeypatch, caplog):
     # Someone deleted the file Zimi could not set aside: the next start goes
-    # by downloads.json.new, and saves to downloads.json again.
+    # by downloads.json.new, and saves to downloads.json again. The list
+    # beside it goes then, and the log says so.
+    import logging
+
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, None)
     (data / "downloads.json.new").write_text(json.dumps({"pending": [_record()]}), encoding="utf-8")
     monkeypatch.setenv("ZIMI_OFFLINE", "1")  # a_2026-01.zim waits, saved, for a run that may use the internet
-    assert lib.resume_pending_downloads() == 0
+    with caplog.at_level(logging.INFO, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
     assert _saved_filenames(data) == ["a_2026-01.zim"]
     assert sorted(os.listdir(data)) == ["downloads.json"]
+    assert [r for r in caplog.records if "downloads.json.new is deleted" in r.getMessage()], "nothing said"
 
 
 def test_the_resume_goes_on_when_the_list_saved_beside_the_file_is_gone(tmp_path, monkeypatch):
@@ -1016,23 +1021,118 @@ def test_the_resume_goes_on_when_the_list_saved_beside_the_file_is_gone(tmp_path
     assert (data / "downloads.json").read_bytes() == saved
 
 
+def _c_record(**fields):
+    """A third pending download (c_2026-01.zim), with `fields` changed."""
+    return _record(**{"url": "https://download.kiwix.org/zim/c_2026-01.zim.meta4", "filename": "c_2026-01.zim",
+                      **fields})
+
+
+def _a_list_saved_beside(data):
+    """downloads.json.new as a run that could not read downloads.json leaves
+    it: c_2026-01.zim, started that run, and b_2026-01.zim with another size;
+    its bytes."""
+    saved = json.dumps({"pending": [_c_record(), _other_record(size_bytes=2000)]}).encode()
+    (data / "downloads.json.new").write_bytes(saved)
+    return saved
+
+
 @pytest.mark.parametrize(
     "listed",
     [[_other_record()], [_other_record(), _record(size_bytes="big")]],
     ids=["clean", "with a bad record"],
 )
-def test_a_readable_file_is_what_the_next_start_goes_by_and_a_list_saved_beside_it_goes(
-    tmp_path, monkeypatch, listed
+def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_lists(
+    tmp_path, monkeypatch, caplog, listed
 ):
-    # downloads.json.new is the list only while downloads.json cannot be
-    # read. Once it can be (a bad record in it is dropped on its own), it is
-    # what Zimi goes by, and the list beside it is out of date: it goes, so a
-    # later start can never go by it.
+    # The run before could not read downloads.json, nor set it aside, and saved
+    # to downloads.json.new. Now downloads.json can be read (a bad record in it
+    # is dropped on its own): the downloads only the list beside it has resume
+    # too, the file's own record of a download wins, and the list beside it is
+    # kept as a copy (said in the log), so its partials stay while it is.
+    import logging
+
     import zimi.library as lib
 
-    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": listed}).encode())
-    (data / "downloads.json.new").write_text(json.dumps({"pending": [_record(filename="c_2026-01.zim")]}), encoding="utf-8")
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": listed}).encode(), ["c_2026-01.zim.tmp"])
+    beside = _a_list_saved_beside(data)
     monkeypatch.setenv("ZIMI_OFFLINE", "1")  # each waits, saved, for a run that may use the internet
-    assert lib.resume_pending_downloads() == 0
-    assert _saved_filenames(data) == ["b_2026-01.zim"]
+    with caplog.at_level(logging.INFO, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    with open(data / "downloads.json", encoding="utf-8") as f:
+        saved = json.load(f)["pending"]
+    assert [(it["filename"], it["size_bytes"]) for it in saved] == [("b_2026-01.zim", 1000), ("c_2026-01.zim", 1000)]
     assert not (data / "downloads.json.new").exists()
+    assert beside in [(data / c).read_bytes() for c in _copies(data)], "the list beside it was not kept"
+    assert len([r for r in caplog.records if "downloads.json.new" in r.getMessage()]) == 1, caplog.text
+    _restart(monkeypatch)
+    (data / "downloads.json").write_text(json.dumps({"pending": []}), encoding="utf-8")
+    protected, orphaned = lib.classify_partials()
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+
+
+def test_a_list_saved_beside_a_file_that_still_cannot_be_set_aside_keeps_its_downloads(
+    tmp_path, monkeypatch
+):
+    # downloads.json lists a bad record and still cannot be moved: the list
+    # beside it, saved by the run before, is not written over. What only it
+    # lists is saved beside the file again, with what the file lists, and the
+    # list as it was is kept as a copy.
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed, ["c_2026-01.zim.tmp"])
+    beside = _a_list_saved_beside(data)
+    _refuse_setting_aside(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim", "c_2026-01.zim"]
+    assert (data / "downloads.json").read_bytes() == listed
+    assert [(data / c).read_bytes() for c in _copies(data)] == [beside]
+    protected, orphaned = lib.classify_partials()
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+
+
+def test_the_list_saved_beside_counts_as_one_of_the_last_three_copies(tmp_path, monkeypatch):
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    for days_ago in (3, 2, 1):
+        (data / _copy_name(time.time() - days_ago * 86400)).write_bytes(b"not json %d" % days_ago)
+    beside = _a_list_saved_beside(data)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    assert [(data / c).read_bytes() for c in _copies(data)] == [b"not json 2", b"not json 1", beside]
+
+
+def test_a_list_saved_beside_that_cannot_be_set_aside_still_adds_its_downloads(tmp_path, monkeypatch, caplog):
+    # It stays where it is (said once), and the next start adds what only it
+    # lists again: nothing is listed twice.
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    beside = _a_list_saved_beside(data)
+    _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.INFO, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+    assert (data / "downloads.json.new").read_bytes() == beside
+    assert _copies(data) == []
+    assert len([r for r in caplog.records if "downloads.json.new" in r.getMessage()]) == 1, caplog.text
+    _restart(monkeypatch)
+    assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+
+
+def test_the_startup_sweep_saves_what_the_list_beside_adds_before_any_resume(tmp_path, monkeypatch):
+    # Zimi stops after its startup sweep, before the resume: the downloads
+    # only the list beside the file named are in downloads.json for the next
+    # start.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    _a_list_saved_beside(data)
+    lib.classify_partials()  # the startup sweep
+    assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
