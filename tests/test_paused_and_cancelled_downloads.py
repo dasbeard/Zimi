@@ -104,6 +104,26 @@ def test_a_download_paused_before_a_restart_is_shown_paused_and_asks_for_nothing
     assert _saved_record(mirrors.filename).get("paused") is True
 
 
+
+def test_a_download_paused_before_a_restart_shows_how_much_of_it_is_here(download_mirrors):
+    # The partial is 3 pieces of a file of 7 and a half: 40%, as /manage/downloads says.
+    mirrors = download_mirrors(countries=("us",))
+    dl_id = restart_with_partial(mirrors, mirrors.body[: 3 * PIECE], paused=True, verified_bytes=3 * PIECE)
+    time.sleep(0.5)
+    row = download_status(dl_id)
+    assert row["paused"] is True
+    assert (row["downloaded_bytes"], row["total_bytes"], row["percent"]) == (3 * PIECE, 7 * PIECE + PIECE // 2, 40.0)
+
+
+def test_a_download_paused_before_a_restart_with_nothing_here_yet_shows_nothing_yet(download_mirrors):
+    mirrors = download_mirrors(countries=("us",))
+    with open(lib._pending_downloads_path(), "w", encoding="utf-8") as f:
+        json.dump({"pending": [{"url": mirrors.meta4_url, "filename": mirrors.filename, "paused": True}]}, f)
+    assert lib.resume_pending_downloads() == 1
+    (dl_id,) = [i for i, d in lib._active_downloads.items() if d["filename"] == mirrors.filename]
+    row = download_status(dl_id)
+    assert (row["paused"], row["downloaded_bytes"]) == (True, 0)
+
 def test_resuming_a_download_paused_before_a_restart_goes_on_from_its_partial(download_mirrors):
     mirrors = download_mirrors(countries=("us",))
     us = mirrors.mirrors[0]

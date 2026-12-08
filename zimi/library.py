@@ -818,6 +818,12 @@ def _enqueue_or_start(dl):
     if dl.get("filename") in _resuming_paused:
         dl["paused"] = True
         dl["_paused_at_start"] = True
+        # Its row shows the partial it goes on from, though nothing has
+        # been asked of anyone yet.
+        try:
+            dl["downloaded_bytes"] = os.path.getsize(dl["dest"] + ".tmp")
+        except OSError:
+            pass  # no partial yet
     if _schedule_defers_now():
         dl["scheduled"] = True
         _insert_into_queue(dl)
