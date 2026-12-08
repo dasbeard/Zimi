@@ -1369,6 +1369,9 @@ _clock = time.time
 # judged downloads.json (the next read is then a startup read), _PENDING, or
 # _BESIDE once downloads.json could be neither read nor set aside.
 _pending_file = None
+# Whether this run has saved what downloads.json.new adds (_settle_beside):
+# a later startup read leaves it alone.
+_beside_taken = False
 
 # The copies set aside, by name: (the filenames their records name, or None
 # when Zimi could not parse the copy; when it was set aside). Read from disk
@@ -1391,8 +1394,9 @@ def _pending_downloads_path():
 def _forget_pending_file():
     """Forget what this run knows about downloads.json and its copies (as a
     restart does)."""
-    global _pending_file, _copies
+    global _pending_file, _copies, _beside_taken
     _pending_file = None
+    _beside_taken = False
     with _copies_lock:
         _copies = None
 
@@ -1671,7 +1675,8 @@ def _read_pending_downloads(at_startup=False):
         # path comes here, and downloads must not wait for a disk read.
         loaded = _load_pending(path)
         clean = loaded.kind == _READ and not loaded.bad
-        if clean and not (at_startup and os.path.lexists(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))):
+        beside_due = at_startup and not _beside_taken and os.path.lexists(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
+        if clean and not beside_due:
             _pending_file = _PENDING
             return loaded.records
         if loaded.kind == _MISSING and not at_startup:
@@ -1835,7 +1840,11 @@ def _take_in_beside(records):
     if beside.kind == _MISSING:
         return records, None
     listed = {it.get("filename") for it in records}
-    added = [it for it in beside.records if it.get("filename") not in listed]
+    added = []
+    for it in beside.records:
+        if it.get("filename") not in listed:  # once, though it lists a download twice
+            listed.add(it.get("filename"))
+            added.append(it)
     return records + added, beside
 
 
@@ -1847,9 +1856,14 @@ def _all_saved(beside, records):
 
 
 def _said_of_beside(beside, records):
-    """What the log says downloads.json.new adds to `records`."""
+    """What the log says downloads.json.new (`beside`) adds to `records`."""
+    if beside.kind != _READ:
+        return "downloads.json.new could not be read (%s): it adds nothing to downloads.json" % beside.why
     added = sum(1 for it in records if any(it is b for b in beside.records))
-    return "downloads.json.new adds %d pending download(s) to downloads.json" % added
+    said = "downloads.json.new adds %d pending download(s) to downloads.json" % added
+    if beside.bad:
+        said += " and lists %d pending download(s) in a shape Zimi never saves, which do not resume" % beside.bad
+    return said
 
 
 def _settle_beside(beside, records, written):
@@ -1865,10 +1879,12 @@ def _settle_beside(beside, records, written):
     if beside is None:
         return
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
+    global _beside_taken
     said = _said_of_beside(beside, records)
     if not written:
         log.warning("%s, which could not be saved: it stays for the next start", said)
         return
+    _beside_taken = True
     err = None
     if _all_saved(beside, records):
         try:
