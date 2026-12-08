@@ -22,7 +22,6 @@ import re
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 
 import pytest
@@ -33,6 +32,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     PIECE,
     download_mirrors,
     download_status,
+    manage_post_body,
     restart_with_partial,
     wait_for,
 )
@@ -800,32 +800,6 @@ def test_a_resume_saved_with_a_fractional_size_goes_on_from_its_partial(download
     assert us.requests == [f"bytes={3 * PIECE}-"], us.requests
 
 
-def _post_manage(path, body):
-    """POST `body` (bytes) to a /manage route of a real handler; (status, JSON answer)."""
-    import threading
-    from http.server import ThreadingHTTPServer
-
-    from zimi.http import ZimHandler
-    from zimi.manage import _generate_api_token
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), ZimHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{server.server_address[1]}{path}",
-            data=body,
-            headers={"Authorization": f"Bearer {_generate_api_token()}", "Content-Type": "application/json"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return resp.status, json.loads(resp.read())
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 def _ask_for_a_download(tmp_path, monkeypatch, route, size):
     """Ask `route` for a download of a_2026-01.zim of `size` (the JSON sent);
     (status, JSON answer)."""
@@ -839,7 +813,7 @@ def _ask_for_a_download(tmp_path, monkeypatch, route, size):
         body = '{"url": %s, "size_bytes": %s}' % (url, size)
     else:
         body = '{"urls": [%s], "sizes": [%s]}' % (url, size)
-    return _post_manage(route, body.encode())
+    return manage_post_body(route, body.encode())
 
 
 # Sizes a request may ask a download for that are not a size in bytes, as

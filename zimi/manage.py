@@ -6911,7 +6911,7 @@ def handle_manage_post(handler, parsed, data):
         size_bytes = data.get("size_bytes")
         if not url:
             return handler._json(400, {"error": "missing 'url' in request body"})
-        if size_bytes is not None and not _lib._is_whole_size(size_bytes):
+        if size_bytes is not None and not _lib.is_whole_size(size_bytes):
             return handler._json(400, {"error": "'size_bytes' is not a whole number of bytes"})
         dl_id, err = _srv._start_download(
             url, size_bytes=size_bytes, actor=activity_actor(handler)
@@ -6954,7 +6954,7 @@ def handle_manage_post(handler, parsed, data):
         sizes = data.get("sizes") or []
         if not isinstance(sizes, list):
             sizes = []
-        if any(sz is not None and not _lib._is_whole_size(sz) for sz in sizes):
+        if any(sz is not None and not _lib.is_whole_size(sz) for sz in sizes):
             return handler._json(400, {"error": "'sizes' holds one that is not a whole number of bytes"})
         ids = []
         errors = []

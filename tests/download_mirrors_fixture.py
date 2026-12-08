@@ -394,9 +394,20 @@ def download_status(dl_id):
 
 
 def manage_post(path, **data):
-    """POST `data` to a /manage route through the real handler, as the UI does."""
+    """POST `data` to a /manage route through the real handler, as the UI
+    does; its JSON answer (an error answer raises HTTPError)."""
+    import json
+
+    return manage_post_body(path, json.dumps(data).encode(), errors_raise=True)[1]
+
+
+def manage_post_body(path, body, errors_raise=False):
+    """POST `body` (bytes) to a /manage route through the real handler;
+    (status, JSON answer). With `errors_raise`, an error answer raises
+    HTTPError instead."""
     import json
     import threading
+    import urllib.error
     import urllib.request
     from http.server import ThreadingHTTPServer
 
@@ -408,14 +419,19 @@ def manage_post(path, **data):
     try:
         req = urllib.request.Request(
             f"http://127.0.0.1:{server.server_address[1]}{path}",
-            data=json.dumps(data).encode(),
+            data=body,
             headers={
                 "Authorization": f"Bearer {_generate_api_token()}",
                 "Content-Type": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if errors_raise:
+                raise
+            return e.code, json.loads(e.read())
     finally:
         server.shutdown()
         server.server_close()

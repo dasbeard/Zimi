@@ -27,6 +27,7 @@ import xml.etree.ElementTree as ET
 import http.client
 import urllib.error
 import urllib.request
+from typing import NamedTuple
 from urllib.parse import urlparse, urlencode, quote
 
 import zimi.server as _srv
@@ -1584,7 +1585,7 @@ def _is_text_or_none(value):
     return value is None or isinstance(value, str)
 
 
-def _is_whole_size(value):
+def is_whole_size(value):
     """A number of bytes: a whole number, not negative, that a float holds."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -1605,9 +1606,9 @@ def _is_size_or_none(value):
 
 
 def _size_or_unknown(value):
-    """`value` when it is a whole number of bytes (_is_whole_size), else
+    """`value` when it is a whole number of bytes (is_whole_size), else
     None: a size Zimi cannot vouch for counts as unknown."""
-    return value if _is_whole_size(value) else None
+    return value if is_whole_size(value) else None
 
 
 # Each field of a pending download that a restart reads, and the shapes Zimi
@@ -1657,35 +1658,47 @@ def _read_pending_downloads(at_startup=False):
     if _pending_file == _BESIDE:
         # Every partial is kept while the file is left in place, so what
         # this one lists only matters to the resume.
-        kind, _seen, found = _load_pending(_pending_downloads_path())
-        return found[0] if kind == "read" else []
+        return _load_pending(_pending_downloads_path()).records
     path = os.path.join(_srv.ZIMI_DATA_DIR, _PENDING)
     while True:
         # Read and parse without the download lock: the disk-usage request
         # path comes here, and downloads must not wait for a disk read.
-        kind, seen, found = _load_pending(path)
-        if kind == "read" and not found[1]:
+        loaded = _load_pending(path)
+        if loaded.kind == "read" and not loaded.bad:
             _pending_file = _PENDING
             if at_startup:
                 _drop_beside()
-            return found[0]
-        if kind == "missing" and not at_startup:
+            return loaded.records
+        if loaded.kind == "missing" and not at_startup:
             return []
-        if kind == "refused" and not at_startup:
-            log.info("downloads.json could not be read just now (%s)", found)
+        if loaded.kind == "refused" and not at_startup:
+            log.info("downloads.json could not be read just now (%s)", loaded.why)
             return None
         with _download_lock:  # no save lands between this check and the move
-            if _identity(_stat(path)) != _identity(seen):
+            if _identity(_stat(path)) != _identity(loaded.seen):
                 continue  # a save replaced it meanwhile, or another reader set it aside: read again
-            return _set_aside(path, kind, found, at_startup)
+            return _set_aside(path, loaded, at_startup)
+
+
+class _Loaded(NamedTuple):
+    """What a pending downloads file holds (_load_pending)."""
+
+    # "read"; "missing"; "refused" (a file that could not be read); or
+    # "corrupt" (anything else).
+    kind: str
+    # What os.stat said of it (None when missing).
+    seen: object = None
+    # Read: its records in the shape Zimi saves, how many others it lists,
+    # and every filename its records name (else None).
+    records: list = []
+    bad: int = 0
+    filenames: frozenset = None
+    # Refused: the error's name; corrupt: why.
+    why: str = None
 
 
 def _load_pending(path):
-    """What the pending downloads file at `path` holds, as (kind, what os.stat
-    said of it, what was found): ("read", ..., (its records in the shape Zimi
-    saves, how many others it lists, every filename its records name)),
-    ("missing", None, None), ("refused", ..., the error's name) for a file
-    that could not be read, or ("corrupt", ..., why) for anything else."""
+    """What the pending downloads file at `path` holds (_Loaded)."""
     seen = None
     try:
         with open(path, "rb") as f:
@@ -1694,19 +1707,19 @@ def _load_pending(path):
     except OSError as e:
         seen = _stat(path)
         if seen is None:
-            return "missing", None, None  # not there, or gone between the open and the look
+            return _Loaded("missing")  # not there, or gone between the open and the look
         # Not a file at all (Windows refuses to open a directory with
         # PermissionError, elsewhere IsADirectoryError): corrupt.
         if stat.S_ISREG(seen.st_mode):
-            return "refused", seen, type(e).__name__
-        return "corrupt", seen, "not a file"
+            return _Loaded("refused", seen, why=type(e).__name__)
+        return _Loaded("corrupt", seen, why="not a file")
     except (ValueError, RecursionError):  # RecursionError: nested too deep to read
-        return "corrupt", seen, "not a list of pending downloads"
+        return _Loaded("corrupt", seen, why="not a list of pending downloads")
     records = found.get("pending", []) if isinstance(found, dict) else None
     if not isinstance(records, list):
-        return "corrupt", seen, "not a list of pending downloads"
+        return _Loaded("corrupt", seen, why="not a list of pending downloads")
     good = [_with_size_checked(it) for it in records if _saved_as_zimi_saves(it)]
-    return "read", seen, (good, len(records) - len(good), _filenames_named(records))
+    return _Loaded("read", seen, good, len(records) - len(good), _filenames_named(records))
 
 
 def _with_size_checked(record):
@@ -1723,8 +1736,8 @@ def _filenames_named(records):
     )
 
 
-def _set_aside(path, kind, found, at_startup):
-    """Move downloads.json (what _load_pending found in it: `kind`, `found`)
+def _set_aside(path, loaded, at_startup):
+    """Move downloads.json (what _load_pending found in it: `loaded`)
     aside as a copy, write a fresh one, say so once, and return the records
     this read goes by. Callers hold _download_lock.
 
@@ -1737,7 +1750,8 @@ def _set_aside(path, kind, found, at_startup):
     is what the start goes by, whatever is beside it (_drop_beside)."""
     global _pending_file
     data = _srv.ZIMI_DATA_DIR
-    records = found[0] if kind == "read" else []
+    kind = loaded.kind
+    records = loaded.records
     copy = None
     if kind != "missing":
         copy = _new_copy_name(data)
@@ -1746,14 +1760,14 @@ def _set_aside(path, kind, found, at_startup):
         except OSError:
             copy = None
         else:
-            _copy_set_aside(copy, found[2] if kind == "read" else None)
+            _copy_set_aside(copy, loaded.filenames)
             _prune_copies(data)
     moved = kind == "missing" or copy is not None
     beside = None
     if at_startup and kind != "read":
-        b_kind, _seen, b_found = _load_pending(os.path.join(data, _BESIDE))
-        if b_kind == "read":
-            beside = records = b_found[0]
+        on_beside = _load_pending(os.path.join(data, _BESIDE))
+        if on_beside.kind == "read":
+            beside = records = on_beside.records
     _pending_file = _PENDING if moved else _BESIDE
     if kind == "missing" and beside is None:
         return []
@@ -1766,9 +1780,9 @@ def _set_aside(path, kind, found, at_startup):
         log.warning("downloads.json is missing: Zimi resumes from downloads.json.new")
         return records
     if kind == "read":
-        said = "downloads.json lists %d pending download(s) in a shape Zimi never saves, which do not resume" % found[1]
+        said = "downloads.json lists %d pending download(s) in a shape Zimi never saves, which do not resume" % loaded.bad
     else:
-        said = "downloads.json could not be read (%s): no downloads resume from it" % found
+        said = "downloads.json could not be read (%s): no downloads resume from it" % loaded.why
     if copy:
         said += ", and it is kept as %s" % copy
     else:
@@ -1847,13 +1861,7 @@ def _prune_copies(data):
 def _filenames_in_copy(path):
     """What the records of the copy at `path` name, or None when Zimi cannot
     parse it."""
-    try:
-        with open(path, "rb") as f:
-            found = json.load(f)
-    except (OSError, ValueError, RecursionError):
-        return None
-    records = found.get("pending") if isinstance(found, dict) else None
-    return _filenames_named(records) if isinstance(records, list) else None
+    return _load_pending(path).filenames
 
 
 def _kept_by_copies():
@@ -4375,31 +4383,31 @@ def _renamed_successor(inst, catalog_index, installed_files):
 _SHA_CHUNK = 1 << 20  # read a file this much at a time to hash it
 
 
-def _file_sha256(path):
-    """Hex sha256 of a file, read in chunks (a ZIM can be gigabytes)."""
-    import hashlib as _hl
-
-    h = _hl.sha256()
+def _hashed(path, cancelled=lambda: False):
+    """Hex sha256 of the file at `path`, read in chunks (a ZIM can be
+    gigabytes); None once `cancelled()` says so, checked before each chunk."""
+    h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(_SHA_CHUNK), b""):
+            if cancelled():
+                return None
             h.update(chunk)
     return h.hexdigest()
 
 
+def _file_sha256(path):
+    """Hex sha256 of a file."""
+    return _hashed(path)
+
+
 def _sha256_of(dl, path):
-    """Hex sha256 of the file at `path`, read in chunks while the row says
-    it is checking; None when `dl` is cancelled meanwhile."""
-    h = hashlib.sha256()
+    """Hex sha256 of the file at `path`, read while the row says it is
+    checking; None when `dl` is cancelled meanwhile."""
     dl["checking"] = True
     try:
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(_SHA_CHUNK), b""):
-                if dl.get("cancelled"):
-                    return None
-                h.update(chunk)
+        return _hashed(path, lambda: dl.get("cancelled"))
     finally:
         dl["checking"] = False
-    return h.hexdigest()
 
 
 def _whole_file_matches(dl, tmp_dest):
@@ -4414,8 +4422,10 @@ def _whole_file_matches(dl, tmp_dest):
     if not want:
         return True
     got = _sha256_of(dl, tmp_dest)
-    if got is None or got == want:
-        return got and True
+    if got is None:
+        return None  # cancelled
+    if got == want:
+        return True
     metalink = _piece_checksums(dl)
     if not metalink:
         return False
@@ -5144,6 +5154,12 @@ def _post_download_finalize(dl):
     )
 
 
+def _end_cancelled(dl):
+    """A cancelled download's thread is ending: its row says so."""
+    dl["done"] = True
+    dl["error"] = "Cancelled"
+
+
 def _download_thread(dl):
     """Background thread that downloads a file with mirror rotation.
 
@@ -5163,8 +5179,7 @@ def _download_thread(dl):
             # its .meta4, until it is resumed.
             _wait_while_paused(dl)
             if dl.get("cancelled"):
-                dl["done"] = True
-                dl["error"] = "Cancelled"
+                _end_cancelled(dl)
                 return
         # Resolve the metalink mirror list here, off the request thread (a slow
         # or unreachable meta4 fetch must never stall the /manage/download POST).
@@ -5241,8 +5256,7 @@ def _download_thread(dl):
                 _post_download_finalize(dl)
                 return
             if _bt_outcome == "cancelled":
-                dl["done"] = True
-                dl["error"] = "Cancelled"
+                _end_cancelled(dl)
                 return
             if _bt_outcome == "stopped":
                 return  # still pending; the next start picks it up
@@ -5297,8 +5311,7 @@ def _download_thread(dl):
                 queue = _to_front(move_to, queue)
             mirror_url = queue.pop(0)
             if dl.get("cancelled"):
-                dl["done"] = True
-                dl["error"] = "Cancelled"
+                _end_cancelled(dl)
                 return
             tries += 1
             # The retry round below comes only after a first round of a .meta4 download.
@@ -5312,8 +5325,7 @@ def _download_thread(dl):
                 continue
             if ok:
                 if err == "Cancelled":
-                    dl["done"] = True
-                    dl["error"] = "Cancelled"
+                    _end_cancelled(dl)
                     return
                 success = True
                 break
@@ -5343,8 +5355,7 @@ def _download_thread(dl):
                 _wait_while_paused(dl)
         if not success:
             if dl.get("cancelled"):
-                dl["done"] = True
-                dl["error"] = "Cancelled"
+                _end_cancelled(dl)
                 return
             dl["done"] = True
             if dl.get("_meta4"):
@@ -5373,8 +5384,7 @@ def _download_thread(dl):
         # anything else reads it as a ZIM.
         matched = _whole_file_matches(dl, tmp_dest)
         if dl.get("cancelled"):
-            dl["done"] = True
-            dl["error"] = "Cancelled"
+            _end_cancelled(dl)
             return
         if not matched:
             log.error("Downloaded file does not match its .meta4 sha-256: %s", loggable(dl["filename"]))
