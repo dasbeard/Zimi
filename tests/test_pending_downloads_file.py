@@ -607,20 +607,75 @@ def test_the_seven_days_count_from_when_the_file_was_set_aside(tmp_path, monkeyp
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
 
 
-def test_a_copy_dated_in_the_future_keeps_every_partial_no_longer_than_seven_days_from_now(tmp_path, monkeypatch):
+@pytest.mark.parametrize("renamed", [True, False], ids=["renamed", "it cannot be renamed"])
+def test_a_copy_dated_in_the_future_keeps_every_partial_no_longer_than_seven_days_from_now(
+    tmp_path, monkeypatch, caplog, renamed
+):
     # Named a year from now (a clock that was wrong when it was set aside):
-    # it counts as set aside when Zimi first finds it.
+    # it counts as set aside when Zimi first finds it, renamed for then. One
+    # that cannot be renamed counts so for the run, and the log says so once.
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
+    now = _fake_clock(monkeypatch)
+    start = now[0]
+    future = _copy_name(start + 365 * 86400)
+    (data / future).write_bytes(b"{not json")
+    if not renamed:
+        _refuse_setting_aside(monkeypatch, future)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        protected, orphaned = lib.classify_partials()
+        assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
+        assert _copies(data) == [_copy_name(start) if renamed else future]
+        now[0] = start + 7 * 86400 + 1
+        protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+    assert len([r for r in caplog.records if future in r.getMessage()]) == (0 if renamed else 1), caplog.text
+
+
+def test_a_copy_dated_in_the_future_keeps_partials_seven_days_from_when_first_found_across_restarts(
+    tmp_path, monkeypatch
+):
+    # Zimi restarts every few days: the 7 days still count from the start
+    # that first found the copy, not from each start.
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
     now = _fake_clock(monkeypatch)
     start = now[0]
     (data / _copy_name(start + 365 * 86400)).write_bytes(b"{not json")
-    protected, orphaned = lib.classify_partials()
-    assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
+    lib.classify_partials()
+    for days in (3, 6):
+        now[0] = start + days * 86400
+        _restart(monkeypatch)
+        protected, orphaned = lib.classify_partials()
+        assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
     now[0] = start + 7 * 86400 + 1
+    _restart(monkeypatch)
     protected, orphaned = lib.classify_partials()
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
+
+def test_copies_dated_in_the_future_never_push_out_a_copy_just_set_aside(tmp_path, monkeypatch, caplog):
+    # Three copies named years ahead, and a downloads.json Zimi cannot parse:
+    # its copy is the newest, so it is one of the last 3 kept, as the log says.
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b"{not json")
+    now = _fake_clock(monkeypatch)
+    for years in (1, 2, 3):
+        (data / _copy_name(now[0] + years * 365 * 86400)).write_bytes(b"not json %d" % years)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        lib.classify_partials()
+    (said,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("downloads.json could not")]
+    kept = re.search(r"kept as (\S+)", said).group(1)
+    assert kept in _copies(data), "the log names a copy that is gone: %s" % _copies(data)
+    assert (data / kept).read_bytes() == b"{not json"
+    assert sorted((data / c).read_bytes() for c in _copies(data)) == [b"not json 2", b"not json 3", b"{not json"]
 
 
 def test_a_copy_deleted_as_one_of_more_than_three_keeps_nothing(tmp_path, monkeypatch):

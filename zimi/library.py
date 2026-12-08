@@ -1923,6 +1923,7 @@ def _move_to_copy(path, filenames):
     copy's name, None), or (None, the error's name) when it cannot be moved.
     """
     data = _srv.ZIMI_DATA_DIR
+    _load_copies()  # those named in the future renamed first, so this one is the newest
     copy = _new_copy_name(data)
     try:
         os.replace(path, os.path.join(data, copy))
@@ -1963,14 +1964,7 @@ def _copy_set_aside(name, filenames):
     when it could not be parsed)."""
     with _copies_lock:
         if _copies is not None:
-            _copies[name] = (filenames, _copy_aged_from(name))
-
-
-def _copy_aged_from(name):
-    """When the copy called `name` counts as set aside: the time in its name,
-    or now, for one Zimi finds named in the future (a clock that was wrong),
-    so it keeps partials no longer than 7 days from now."""
-    return min(_copy_set_aside_at(name)[0], _clock())
+            _copies[name] = (filenames, _copy_set_aside_at(name)[0])
 
 
 def _prune_copies(data):
@@ -2001,22 +1995,49 @@ def _filenames_in_copy(path):
     return _load_pending(path).filenames
 
 
+def _load_copies():
+    """Read the copies set aside into _copies, once a run (until
+    _forget_pending_file). One named for a time later than Zimi's clock (a
+    clock that was wrong when it was set aside) is renamed for now, so it
+    keeps partials no longer than 7 days from when Zimi first found it, and
+    is pruned as the copy it is; when it cannot be renamed, it counts as set
+    aside now, this run, and the log says so."""
+    global _copies
+    with _copies_lock:
+        if _copies is not None:
+            return
+        data = _srv.ZIMI_DATA_DIR
+        try:
+            names = os.listdir(data)
+        except OSError:
+            names = []
+        now = _clock()
+        _copies = {}
+        for when, name in sorted((_copy_set_aside_at(n), n) for n in names if _copy_set_aside_at(n)):
+            filenames = _filenames_in_copy(os.path.join(data, name))
+            at = when[0]
+            if at > now:
+                at = now
+                renamed = _new_copy_name(data)
+                try:
+                    os.replace(os.path.join(data, name), os.path.join(data, renamed))
+                except OSError as e:
+                    log.warning(
+                        "%s is named for a time after now and could not be renamed (%s): it counts as set aside now",
+                        name,
+                        type(e).__name__,
+                    )
+                else:
+                    log.info("%s is named for a time after now: it is renamed %s", name, renamed)
+                    name = renamed
+            _copies[name] = (filenames, at)
+
+
 def _kept_by_copies():
     """What the copies keep: (the filenames their records name, whether a
     copy Zimi could not parse keeps every partial)."""
-    global _copies
+    _load_copies()
     with _copies_lock:
-        if _copies is None:
-            data = _srv.ZIMI_DATA_DIR
-            try:
-                names = os.listdir(data)
-            except OSError:
-                names = []
-            _copies = {}
-            for name in names:
-                when = _copy_set_aside_at(name)
-                if when:
-                    _copies[name] = (_filenames_in_copy(os.path.join(data, name)), _copy_aged_from(name))
         copies = list(_copies.values())
     now = _clock()
     named, keep_all = set(), False
