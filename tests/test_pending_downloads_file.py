@@ -678,6 +678,27 @@ def test_copies_dated_in_the_future_never_push_out_a_copy_just_set_aside(tmp_pat
     assert sorted((data / c).read_bytes() for c in _copies(data)) == [b"not json 2", b"not json 3", b"{not json"]
 
 
+def test_a_copy_dated_in_the_future_is_pruned_as_the_oldest_once_three_newer_are_set_aside(tmp_path, monkeypatch):
+    # Renamed for when Zimi first found it, three copies set aside later push
+    # it out of the last 3, and the partial only it named is kept no longer.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["p0_2026-01.zim.tmp"])
+    now = _fake_clock(monkeypatch)
+    (data / _copy_name(now[0] + 365 * 86400)).write_text(
+        json.dumps({"pending": [{"filename": "p0_2026-01.zim"}, 1]}), encoding="utf-8"
+    )
+    lib.classify_partials()
+    for i in range(3):
+        now[0] += 60
+        (data / "downloads.json").write_bytes(b"not json %d" % i)
+        lib.classify_partials()
+    assert [(data / c).read_bytes() for c in _copies(data)] == [b"not json 0", b"not json 1", b"not json 2"]
+    now[0] += 7 * 86400 + 1  # the copies Zimi could not parse keep every partial no longer
+    protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["p0_2026-01.zim.tmp"]
+
+
 def test_a_copy_deleted_as_one_of_more_than_three_keeps_nothing(tmp_path, monkeypatch):
     import zimi.library as lib
 
@@ -1213,6 +1234,7 @@ def test_a_download_only_a_list_beside_that_cannot_be_set_aside_named_does_not_c
     lib.resume_pending_downloads()
     assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
     assert _saved_filenames(data) == ["b_2026-01.zim"]
+    assert not (data / "downloads.json.new").exists(), "the emptied list beside it was left at the next start"
 
 
 def _disk_full_for_the_pending_downloads(monkeypatch, name="downloads.json"):
@@ -1428,6 +1450,7 @@ def test_a_bad_record_in_a_list_beside_is_said_as_one_in_downloads_json_is(tmp_p
     assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
     (said,) = _said_of_the_list_beside(caplog)
     assert "1 pending download(s) in a shape Zimi never saves" in said, said
+    assert _the_copy(data) in said, "the list with the bad record was not kept as a copy"
 
 
 def test_the_startup_sweep_saves_what_the_list_beside_adds_before_any_resume(tmp_path, monkeypatch):
