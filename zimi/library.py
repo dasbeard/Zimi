@@ -4459,7 +4459,10 @@ def _whole_file_matches(dl, tmp_dest):
     A file that does not match has every piece checked again (the bytes a
     restart trusted too), and is fetched again from the first bad piece on;
     then it is hashed again. False when it still does not match, or no
-    piece is bad to fetch again; None when cancelled meanwhile."""
+    piece is bad to fetch again; None when cancelled meanwhile. When no
+    source answers for the fetch again, raises ConnectionError: a passing
+    outage, so the partial, good up to its first bad piece, is kept for
+    Retry to go on from."""
     want = getattr(dl.get("_metalink"), "sha256", None)
     if not want:
         return True
@@ -4487,7 +4490,7 @@ def _whole_file_matches(dl, tmp_dest):
         if ok:
             break
     else:
-        return False
+        raise ConnectionError("no source answered to mend the file")
     got = _sha256_of(dl, tmp_dest)
     return None if got is None else got == want
 

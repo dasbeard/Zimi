@@ -825,6 +825,49 @@ def test_a_file_whose_pieces_cannot_say_where_it_is_wrong_fails_with_a_generic_e
     assert mirrors.mirrors[0].requests == [None]
 
 
+def _sources_fail_once_it_is_hashed(monkeypatch, mirrors):
+    """From the moment the download hashes its finished file, every source of
+    `mirrors` answers 503: a network outage while the file is mended."""
+    real = lib._sha256_of
+
+    def failing(dl, path):
+        for m in [mirrors.origin, *mirrors.mirrors]:
+            m.fail_status = 503
+        return real(dl, path)
+
+    monkeypatch.setattr(lib, "_sha256_of", failing)
+
+
+def test_a_file_whose_mending_finds_no_source_keeps_its_partial_and_retry_finishes_it(
+    download_mirrors, monkeypatch
+):
+    # The file does not match its sha-256 and a piece is bad, but no source
+    # answers while it is fetched again: a passing outage, so the partial up
+    # to the bad piece stays, the error is the generic one, and Retry (the
+    # row's button: Download again) goes on from it.
+    import zimi.server as srv
+    from download_mirrors_fixture import manage_post
+
+    mirrors = download_mirrors(countries=("us",))
+    us = mirrors.mirrors[0]
+    partial = _a_partial_damaged_inside_its_verified_bytes(mirrors.body)
+    _sources_fail_once_it_is_hashed(monkeypatch, mirrors)
+    row = _finish(restart_with_partial(mirrors, partial, verified_bytes=3 * PIECE))
+    assert row["error"] == "Download failed"
+    tmp = os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp")
+    assert os.path.exists(tmp), "the partial was deleted"
+    assert os.path.getsize(tmp) == PIECE, "the partial was not kept up to its bad piece"
+    assert not os.path.exists(os.path.join(srv.ZIM_DIR, mirrors.filename))
+    for m in [mirrors.origin, us]:
+        m.fail_status = None
+    del us.requests[:]
+    again = manage_post("/manage/download", url=mirrors.meta4_url)["id"]
+    row = _finish(again)
+    assert row["error"] is None, row["error"]
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert us.requests == [f"bytes={PIECE}-"], us.requests
+
+
 def _held_at_its_hash(monkeypatch, mirrors):
     """Hold the download of `mirrors` as it opens its finished file to hash it
     (no other read of a fresh download opens it), until the returned Event is
