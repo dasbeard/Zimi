@@ -455,6 +455,23 @@ def test_only_the_last_three_copies_are_kept(tmp_path, monkeypatch):
     assert [(data / c).read_bytes() for c in _copies(data)] == [b"not json 1", b"not json 2", b"not json 3"]
 
 
+
+def test_a_directory_copy_with_something_in_it_is_kept_beyond_the_last_three(tmp_path, monkeypatch):
+    # What is in a directory is not Zimi's to delete: only an empty one goes.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, "dir")
+    (data / "downloads.json" / "kept by hand").write_bytes(b"mine")
+    now = _fake_clock(monkeypatch)
+    assert lib._read_pending_downloads() == []
+    for i in range(3):
+        now[0] += 60
+        (data / "downloads.json").write_bytes(b"not json %d" % i)
+        assert lib._read_pending_downloads() == []
+    oldest = _copies(data)[0]
+    assert len(_copies(data)) == 4
+    assert (data / oldest / "kept by hand").read_bytes() == b"mine"
+
 def test_copies_set_aside_in_the_same_second_each_keep_their_own(tmp_path, monkeypatch):
     import zimi.library as lib
 
