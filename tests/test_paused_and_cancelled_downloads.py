@@ -212,21 +212,36 @@ def test_cancelling_a_queued_download_deletes_its_partial(download_mirrors, monk
     assert _partials() == [running.filename + ".tmp"]
 
 
-def test_a_download_started_again_while_the_cancelled_one_ends_keeps_its_partial(download_mirrors):
+def test_a_download_started_again_while_the_cancelled_one_ends_keeps_its_partial(download_mirrors, monkeypatch):
     # Cancel a paused download, then Download again at once: the new download
     # takes up the same partial before the cancelled one's thread has ended
-    # (paused, it writes nothing more). That partial is the new download's
-    # now, and it finishes.
+    # (paused, it writes nothing more; held here until the new one is
+    # started). That partial is the new download's now, and it finishes.
+    import threading
+
     mirrors = download_mirrors(countries=("us",))
     us = mirrors.mirrors[0]
     us.chunk_delay = 0.05
     cancelled = _start(mirrors)
+    go_on = threading.Event()
+    real_wait = lib._wait_while_paused
+
+    def held(dl):
+        real_wait(dl)
+        if dl.get("id") == cancelled and dl.get("cancelled"):
+            go_on.wait(30)
+
+    monkeypatch.setattr(lib, "_wait_while_paused", held)
     assert wait_for(lambda: download_status(cancelled)["downloaded_bytes"] >= PIECE)
     manage_post("/manage/pause", id=cancelled)
     us.chunk_delay = 0.2
-    assert lib._cancel_download(cancelled)[0] == "cancelling"
-    again = _start(mirrors)
-    assert again != cancelled
+    try:
+        assert lib._cancel_download(cancelled)[0] == "cancelling"
+        again = _start(mirrors)
+        assert again != cancelled
+        assert not download_status(cancelled)["done"], "the cancelled download ended before the new one started"
+    finally:
+        go_on.set()
     assert _finish(cancelled)["error"] == "Cancelled"
     assert _partials() == [mirrors.filename + ".tmp"]
     us.chunk_delay = 0

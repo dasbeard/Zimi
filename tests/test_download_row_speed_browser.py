@@ -81,3 +81,50 @@ def test_the_download_row_shows_its_speed_in_the_languages_unit(served, lang, un
         manage_post("/manage/resume", id=dl_id)
         us.chunk_delay = 0
         assert wait_for(lambda: download_status(dl_id)["done"], timeout=30)
+
+
+@pytest.mark.parametrize("lang, unit", [("ar", "ك.بايت/ث"), ("en", "KB/s")])
+def test_a_download_under_a_tenth_of_a_megabyte_a_second_shows_its_speed_in_kilobytes(served, lang, unit):
+    # About 32 KB/s (16 KiB every half second): in whole kilobytes a second,
+    # in the language's unit, not "0.0 MB/s".
+    from download_mirrors_fixture import fake_zim
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+    from playwright.sync_api import sync_playwright
+
+    base, download_mirrors = served
+    mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=40))
+    us = mirrors.mirrors[0]
+    us.chunk_delay = 0.5
+    dl_id, err = lib._start_download(mirrors.meta4_url, size_bytes=len(mirrors.body))
+    assert err is None, err
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > 0)
+    try:
+        with sync_playwright() as pw:
+            br = pw.chromium.launch()
+            try:
+                pg = br.new_context(viewport=PHONE, locale=lang, service_workers="block").new_page()
+                errors = []
+                pg.on("pageerror", lambda e: errors.append(str(e)))
+                pg.goto(base + "/?manage")
+                pg.locator('.manage-tab[data-tab="downloads"]').click()
+                size = pg.locator("#manage-downloads .dl-item .dl-size").first
+                size.wait_for(timeout=20000)
+                # The rate is taken between two polls that saw the download move.
+                try:
+                    shown = pg.wait_for_function(
+                        """u => {
+                            const t = (document.querySelector('#manage-downloads .dl-item .dl-size') || {}).innerText || '';
+                            return t.includes(u) && t;
+                        }""",
+                        arg=unit,
+                        timeout=30000,
+                    ).json_value()
+                except PlaywrightTimeout:
+                    shown = size.inner_text()  # never in kilobytes a second
+                assert unit in shown and "MB/s" not in shown and "م.ب/ث" not in shown, shown
+                assert not errors, errors
+            finally:
+                br.close()
+    finally:
+        us.chunk_delay = 0
+        assert wait_for(lambda: download_status(dl_id)["done"], timeout=30)

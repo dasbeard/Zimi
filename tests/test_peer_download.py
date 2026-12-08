@@ -309,6 +309,7 @@ def test_the_row_of_a_peer_download_shows_the_size_the_peer_advertised_before_it
     monkeypatch.setattr(disc, "fetch_peer_list", lambda name: [{"file": "slowpeer_2026-01.zim", "size_bytes": len(_BODY)}])
     monkeypatch.setattr(lib, "_post_download_finalize", lambda dl: None)
     monkeypatch.setattr(lib._srv, "open_archive", lambda path: object())
+    before = set(threading.enumerate())
     try:
         dl_id, err = lib._start_peer_download("slow", "slowpeer_2026-01.zim")
         assert err is None
@@ -325,6 +326,9 @@ def test_the_row_of_a_peer_download_shows_the_size_the_peer_advertised_before_it
         assert row["size_bytes"] == len(_BODY)  # installed: its size on disk
     finally:
         answer.set()
+        # Its thread saves the pending downloads last: it ends before
+        # ZIM_DIR and the data directory go back to the defaults.
+        _download_threads_end(before)
         server.shutdown()
         server.server_close()
         _srv._active_downloads.pop(dl_id, None)
