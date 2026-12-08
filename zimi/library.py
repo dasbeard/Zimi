@@ -1881,7 +1881,14 @@ def _copy_set_aside(name, filenames):
     when it could not be parsed)."""
     with _copies_lock:
         if _copies is not None:
-            _copies[name] = (filenames, _copy_set_aside_at(name)[0])
+            _copies[name] = (filenames, _copy_aged_from(name))
+
+
+def _copy_aged_from(name):
+    """When the copy called `name` counts as set aside: the time in its name,
+    or now, for one Zimi finds named in the future (a clock that was wrong),
+    so it keeps partials no longer than 7 days from now."""
+    return min(_copy_set_aside_at(name)[0], _clock())
 
 
 def _prune_copies(data):
@@ -1927,7 +1934,7 @@ def _kept_by_copies():
             for name in names:
                 when = _copy_set_aside_at(name)
                 if when:
-                    _copies[name] = (_filenames_in_copy(os.path.join(data, name)), when[0])
+                    _copies[name] = (_filenames_in_copy(os.path.join(data, name)), _copy_aged_from(name))
         copies = list(_copies.values())
     now = _clock()
     named, keep_all = set(), False

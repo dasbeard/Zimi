@@ -590,6 +590,22 @@ def test_the_seven_days_count_from_when_the_file_was_set_aside(tmp_path, monkeyp
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
 
 
+
+def test_a_copy_dated_in_the_future_keeps_every_partial_no_longer_than_seven_days_from_now(tmp_path, monkeypatch):
+    # Named a year from now (a clock that was wrong when it was set aside):
+    # it counts as set aside when Zimi first finds it.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
+    now = _fake_clock(monkeypatch)
+    start = now[0]
+    (data / _copy_name(start + 365 * 86400)).write_bytes(b"{not json")
+    protected, orphaned = lib.classify_partials()
+    assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
+    now[0] = start + 7 * 86400 + 1
+    protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
 def test_a_copy_deleted_as_one_of_more_than_three_keeps_nothing(tmp_path, monkeypatch):
     import zimi.library as lib
 
