@@ -21,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -32,6 +33,7 @@ from download_mirrors_fixture import (  # noqa: E402,F401
     PIECE,
     download_mirrors,
     download_status,
+    manage_post,
     manage_post_body,
     restart_with_partial,
     wait_for,
@@ -314,11 +316,15 @@ def _in_process(tmp_path, monkeypatch, downloads_json, partials=()):
 
 def _restart(monkeypatch):
     """This process's Zimi as a restart leaves it: nothing in memory about
-    downloads or their file (the files on disk stay)."""
+    downloads or their file (the files on disk stay). The /manage routes
+    see the same downloads (zimi.server's names for them)."""
     import zimi.library as lib
+    import zimi.server as srv
 
-    monkeypatch.setattr(lib, "_active_downloads", {})
-    monkeypatch.setattr(lib, "_download_queue", [])
+    for name, fresh in (("_active_downloads", {}), ("_download_queue", [])):
+        monkeypatch.setattr(lib, name, fresh)
+        if hasattr(srv, name):
+            monkeypatch.setattr(srv, name, fresh)
     monkeypatch.setattr(lib, "_kept_pending", {})
     lib._forget_pending_file()
 
@@ -1145,6 +1151,15 @@ def _a_list_saved_beside(data):
     return saved
 
 
+def _a_list_saved_beside_with_a_bad_record(data):
+    """downloads.json.new listing c_2026-01.zim and a record in a shape Zimi
+    never saves: a copy of it keeps what downloads.json, once saved, does
+    not. Its bytes."""
+    saved = json.dumps({"pending": [_c_record(), _record(size_bytes="big")]}).encode()
+    (data / "downloads.json.new").write_bytes(saved)
+    return saved
+
+
 @pytest.mark.parametrize(
     "listed",
     [[_other_record()], [_other_record(), _record(size_bytes="big")]],
@@ -1156,8 +1171,8 @@ def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_li
     # The run before could not read downloads.json, nor set it aside, and saved
     # to downloads.json.new. Now downloads.json can be read (a bad record in it
     # is dropped on its own): the downloads only the list beside it has resume
-    # too, the file's own record of a download wins, and the list beside it is
-    # kept as a copy (said in the log), so its partials stay while it is.
+    # too, the file's own record of a download wins, and the list beside it,
+    # whose downloads downloads.json now lists, is deleted (said in the log).
     import logging
 
     import zimi.library as lib
@@ -1171,10 +1186,9 @@ def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_li
         saved = json.load(f)["pending"]
     assert [(it["filename"], it["size_bytes"]) for it in saved] == [("b_2026-01.zim", 1000), ("c_2026-01.zim", 1000)]
     assert not (data / "downloads.json.new").exists()
-    assert beside in [(data / c).read_bytes() for c in _copies(data)], "the list beside it was not kept"
+    assert beside not in [(data / c).read_bytes() for c in _copies(data)], "a copy keeps nothing more"
     assert len([r for r in caplog.records if "downloads.json.new" in r.getMessage()]) == 1, caplog.text
     _restart(monkeypatch)
-    (data / "downloads.json").write_text(json.dumps({"pending": []}), encoding="utf-8")
     protected, orphaned = lib.classify_partials()
     assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
 
@@ -1182,21 +1196,21 @@ def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_li
 def test_a_list_saved_beside_a_file_that_still_cannot_be_set_aside_keeps_its_downloads(
     tmp_path, monkeypatch
 ):
-    # downloads.json lists a bad record and still cannot be moved: the list
-    # beside it, saved by the run before, is not written over. What only it
-    # lists is saved beside the file again, with what the file lists, and the
-    # list as it was is kept as a copy.
+    # downloads.json lists a bad record and still cannot be moved: what only
+    # the list beside it (saved by the run before) lists is saved beside the
+    # file again, with what the file lists. It lists no download that list
+    # does not, so no copy is made of it.
     import zimi.library as lib
 
     listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
     data = _in_process(tmp_path, monkeypatch, listed, ["c_2026-01.zim.tmp"])
-    beside = _a_list_saved_beside(data)
+    _a_list_saved_beside(data)
     _refuse_setting_aside(monkeypatch)
     monkeypatch.setenv("ZIMI_OFFLINE", "1")
     assert lib.resume_pending_downloads() == 0
     assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim", "c_2026-01.zim"]
     assert (data / "downloads.json").read_bytes() == listed
-    assert [(data / c).read_bytes() for c in _copies(data)] == [beside]
+    assert _copies(data) == []
     protected, orphaned = lib.classify_partials()
     assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
 
@@ -1207,7 +1221,7 @@ def test_the_list_saved_beside_counts_as_one_of_the_last_three_copies(tmp_path, 
     data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
     for days_ago in (3, 2, 1):
         (data / _copy_name(time.time() - days_ago * 86400)).write_bytes(b"not json %d" % days_ago)
-    beside = _a_list_saved_beside(data)
+    beside = _a_list_saved_beside_with_a_bad_record(data)
     monkeypatch.setenv("ZIMI_OFFLINE", "1")
     assert lib.resume_pending_downloads() == 0
     assert [(data / c).read_bytes() for c in _copies(data)] == [b"not json 2", b"not json 1", beside]
@@ -1222,7 +1236,7 @@ def test_a_download_only_a_list_beside_that_cannot_be_set_aside_named_does_not_c
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
-    _a_list_saved_beside(data)
+    _a_list_saved_beside_with_a_bad_record(data)
     _refuse_setting_aside(monkeypatch, "downloads.json.new")
     _held_for_the_download_window(monkeypatch)
     lib.resume_pending_downloads()
@@ -1290,7 +1304,7 @@ def test_a_list_beside_that_cannot_be_set_aside_nor_emptied_stays_for_the_next_s
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
-    beside = _a_list_saved_beside(data)
+    beside = _a_list_saved_beside_with_a_bad_record(data)
     _refuse_setting_aside(monkeypatch, "downloads.json.new")
     _disk_full_for_the_pending_downloads(monkeypatch, "downloads.json.new")
     monkeypatch.setenv("ZIMI_OFFLINE", "1")
@@ -1412,7 +1426,7 @@ def test_a_list_beside_that_cannot_be_set_aside_is_said_once_a_run(tmp_path, mon
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
-    _a_list_saved_beside(data)
+    _a_list_saved_beside_with_a_bad_record(data)
     _refuse_setting_aside(monkeypatch, "downloads.json.new")
     monkeypatch.setenv("ZIMI_OFFLINE", "1")
     with caplog.at_level(logging.WARNING, logger="zimi"):
@@ -1516,3 +1530,92 @@ def test_a_full_disk_never_loses_what_only_a_list_beside_a_file_that_cannot_be_s
     assert lib.resume_pending_downloads() == 0
     assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim", "c_2026-01.zim"]
     assert [(data / c).read_bytes() for c in _copies(data)] == [beside]
+
+
+def _in_an_older_shape(record):
+    """`record` as an older Zimi saved it: no piece checks, download mirror
+    or probe results."""
+    return {k: v for k, v in record.items() if k not in ("verified_bytes", "mirror", "mirror_locked", "probed")}
+
+
+def test_starts_beside_a_file_in_an_older_shape_that_cannot_be_set_aside_never_push_out_real_copies(
+    tmp_path, monkeypatch
+):
+    # downloads.json, saved by an older Zimi, lists a bad record and cannot be
+    # moved, nor can downloads.json.new: each start saves its list (in
+    # today's shape) beside it again. The downloads it lists are all in the
+    # list each start goes by, so no copy is made of it, and the last 3 real
+    # copies stay.
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_in_an_older_shape(_other_record()), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    (data / "downloads.json.new").write_text(
+        json.dumps({"pending": [_other_record(), _c_record()]}), encoding="utf-8"
+    )
+    real = [_copy_name(time.time() - days * 86400) for days in (3, 2, 1)]
+    for name in real:
+        (data / name).write_bytes(b"not json")
+    _refuse_setting_aside(monkeypatch)
+    _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    for _ in range(4):
+        assert lib.resume_pending_downloads() == 0
+        _restart(monkeypatch)
+    assert _copies(data) == real
+    assert sorted(_saved_filenames(data, "downloads.json.new")) == ["b_2026-01.zim", "c_2026-01.zim"]
+
+
+def _resumed_beside_a_file_that_cannot_be_set_aside(mirrors, monkeypatch, **saved):
+    """downloads.json lists the download of `mirrors` (`saved` adds to its
+    record) and a bad record, and cannot be moved: the restart's resume,
+    with the download held before it reads its .meta4. Returns the
+    download."""
+    import zimi.library as lib
+    import zimi.server as srv
+
+    record = _record(url=mirrors.meta4_url, filename=mirrors.filename, size_bytes=len(mirrors.body), **saved)
+    with open(os.path.join(srv.ZIMI_DATA_DIR, "downloads.json"), "w", encoding="utf-8") as f:
+        json.dump({"pending": [record, _record(size_bytes="big")]}, f)
+    _refuse_setting_aside(monkeypatch)
+    assert lib.resume_pending_downloads() == 1
+    return _the_download(mirrors)
+
+
+def _the_download(mirrors):
+    """The download of `mirrors` this run has."""
+    import zimi.library as lib
+
+    return next(d for d in lib._active_downloads.values() if d["filename"] == mirrors.filename)
+
+
+def _let_go(gate, downloads):
+    """Cancel `downloads` (held at their .meta4 by `gate`), then let them go."""
+    for dl in downloads:
+        dl["cancelled"] = True
+    gate.set()
+
+
+def test_starts_beside_a_file_that_cannot_be_set_aside_make_no_copy_for_what_changed_in_a_run(
+    download_mirrors, monkeypatch
+):
+    # Each run pauses or resumes the download, so the list saved beside
+    # downloads.json records it otherwise than the file does: it lists the
+    # same download, so no copy is made of it.
+    import zimi.library as lib
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us",))
+    gate = mirrors.origin.meta4_gate = threading.Event()
+    held = [_resumed_beside_a_file_that_cannot_be_set_aside(mirrors, monkeypatch)]
+    try:
+        for _ in range(3):
+            dl = held[-1]
+            manage_post("/manage/resume" if dl.get("paused") else "/manage/pause", id=dl["id"])
+            _restart(monkeypatch)
+            assert lib.resume_pending_downloads() == 1
+            held.append(_the_download(mirrors))
+        assert _copies(srv.ZIMI_DATA_DIR) == []
+    finally:
+        _let_go(gate, held)
+

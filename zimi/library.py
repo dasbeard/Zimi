@@ -1855,10 +1855,12 @@ def _take_in_beside(records):
 
 
 def _all_saved(beside, records):
-    """Whether every record of the list beside downloads.json (`beside`, a
-    _Loaded) is among `records`, as it is: a copy of it would keep nothing
-    more."""
-    return beside.kind == _READ and not beside.bad and all(it in records for it in beside.records)
+    """Whether every download the list beside downloads.json (`beside`, a
+    _Loaded) lists is among `records`, and it lists nothing else: a copy of
+    it would keep no partial more. (A download's record may differ, as a
+    run saved it later or an older Zimi earlier: one record of it is kept.)"""
+    saved = {it.get("filename") for it in records}
+    return beside.kind == _READ and not beside.bad and beside.filenames <= saved
 
 
 def _said_of_beside(beside, added):
