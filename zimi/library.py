@@ -1372,18 +1372,29 @@ _COPY_CLOCK_SLACK_SECONDS = 86400
 # judged downloads.json (the next read is then a startup read), _PENDING, or
 # _BESIDE once downloads.json could be neither read nor set aside.
 _pending_file = None
-# Whether this run has saved what downloads.json.new adds (_settle_beside):
-# a later startup read leaves it alone.
-_beside_taken = False
-# Whether this run has said it could not save what downloads.json.new adds.
-_beside_unsaved_said = False
-# The downloads.json Zimi saves downloads.json.new over this run (_BESIDE),
-# when it read it: its _identity, as a list, saved with each save of
-# downloads.json.new, so a later start knows that list is the newer.
-_beside_over = None
-# Whether a downloads.json.new Zimi could neither read nor set aside is left
-# in place this run: it keeps every partial while it is.
-_beside_left_unread = False
+
+
+class _BesideThisRun:
+    """What this run knows of downloads.json.new (_beside_run; a restart
+    starts afresh: _forget_pending_file)."""
+
+    def __init__(self):
+        # Whether this run has saved what it adds (_settle_beside): a later
+        # startup read leaves it alone.
+        self.taken = False
+        # Whether this run has said it could not save what it adds.
+        self.unsaved_said = False
+        # The downloads.json Zimi saves downloads.json.new over this run
+        # (_BESIDE), when it read it: its stamp (_over_stamp), saved with
+        # each save of downloads.json.new, so a later start knows that list
+        # is the newer.
+        self.over = None
+        # Whether one Zimi could neither read nor set aside is left in
+        # place this run: it keeps every partial while it is.
+        self.left_unread = False
+
+
+_beside_run = _BesideThisRun()
 
 # The copies set aside, by name: (the filenames their records name, or None
 # when Zimi could not parse the copy; when it was set aside). Read from disk
@@ -1406,10 +1417,9 @@ def _pending_downloads_path():
 def _forget_pending_file():
     """Forget what this run knows about downloads.json and its copies (as a
     restart does)."""
-    global _pending_file, _copies, _beside_taken, _beside_unsaved_said, _beside_left_unread, _beside_over
+    global _pending_file, _copies, _beside_run
     _pending_file = None
-    _beside_over = None
-    _beside_taken = _beside_unsaved_said = _beside_left_unread = False
+    _beside_run = _BesideThisRun()
     with _copies_lock:
         _copies = None
 
@@ -1478,8 +1488,8 @@ def _write_pending_downloads(also=()):
     pending = here | set(_kept_pending)
     items += [it for it in also if it.get("filename") not in pending]
     saved = {"pending": items}
-    if _pending_file == _BESIDE and _beside_over is not None:
-        saved["over"] = _beside_over
+    if _pending_file == _BESIDE and _beside_run.over is not None:
+        saved["over"] = _beside_run.over
     return _srv._atomic_write_json(_pending_downloads_path(), saved)
 
 
@@ -1691,7 +1701,7 @@ def _read_pending_downloads(at_startup=False):
         # path comes here, and downloads must not wait for a disk read.
         loaded = _load_pending(path)
         clean = loaded.kind == _READ and not loaded.bad
-        beside_due = at_startup and not _beside_taken and os.path.lexists(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
+        beside_due = at_startup and not _beside_run.taken and os.path.lexists(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
         if clean and not beside_due:
             _pending_file = _PENDING
             return loaded.records
@@ -1734,7 +1744,7 @@ class _Loaded(NamedTuple):
     # Refused: the error's name; corrupt: why.
     why: str = None
     # Read, at downloads.json.new: the downloads.json it was saved over (its
-    # _identity, as a list), or None.
+    # _over_stamp), or None.
     over: list = None
 
 
@@ -1791,7 +1801,7 @@ def _set_aside(path, loaded, at_startup):
     takes downloads.json's place when it can. A downloads.json Zimi can read
     is what the start goes by, with what only the list beside it names added
     (_take_in_beside)."""
-    global _pending_file, _beside_over
+    global _pending_file
     data = _srv.ZIMI_DATA_DIR
     kind = loaded.kind
     records = list(loaded.records)
@@ -1800,11 +1810,11 @@ def _set_aside(path, loaded, at_startup):
         records, beside_file, added = _take_in_beside(loaded)
     copy = None
     if kind != _MISSING:
-        copy = _move_to_copy(path, loaded.filenames)[0]
+        copy = _move_aside_as_copy(path, loaded.filenames)[0]
     moved = kind == _MISSING or copy is not None
     if kind == _READ and not moved:
         # What downloads.json.new holds from now on is newer than this file.
-        _beside_over = list(_identity(loaded.seen))
+        _beside_run.over = _over_stamp(loaded)
     if beside_file is not None and not moved:
         # The list is saved to downloads.json.new itself.
         _keep_beside_before_saving_over_it(beside_file, added, records)
@@ -1844,8 +1854,7 @@ def _drop_beside():
     """Delete downloads.json.new, at startup, once its list has taken
     downloads.json's place: a later start must never go by it, and a later
     startup read this run leaves it alone."""
-    global _beside_taken
-    _beside_taken = True
+    _beside_run.taken = True
     try:
         os.remove(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     except OSError as e:
@@ -1872,23 +1881,23 @@ def _take_in_beside(loaded):
     beside = _load_pending(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     if beside.kind == _MISSING:
         return own, None, 0
-    if beside.kind == _READ and beside.over == list(_identity(loaded.seen)):
+    if beside.kind == _READ and beside.over == _over_stamp(loaded):
         records = []
     else:
         records = list(own)
     newer = beside.kind == _READ and beside.seen.st_mtime_ns > loaded.seen.st_mtime_ns
-    at = {it.get("filename"): i for i, it in enumerate(records)}
-    taken = set()
+    index_of = {it.get("filename"): i for i, it in enumerate(records)}
+    added_from_beside = set()
     for it in beside.records:
         filename = it.get("filename")
-        if filename in taken:
+        if filename in added_from_beside:
             continue  # once, though it lists a download twice
-        taken.add(filename)
-        if filename not in at:
-            at[filename] = len(records)
+        added_from_beside.add(filename)
+        if filename not in index_of:
+            index_of[filename] = len(records)
             records.append(it)
         elif newer:
-            records[at[filename]] = it
+            records[index_of[filename]] = it
     listed = {it.get("filename") for it in own}
     return records, beside, sum(1 for it in records if it.get("filename") not in listed)
 
@@ -1921,19 +1930,19 @@ def _settle_beside(beside, added, records, written):
     aside as a copy, so the partials it names stay while the copy is kept,
     or deleted when downloads.json lists everything it does. One that cannot
     be moved is emptied, so a download cancelled or finished this run does
-    not come back from it; one Zimi cannot read stays as it is. Until the records are saved it stays as it is,
-    for the next start. Says so once a run. Callers hold _download_lock."""
-    global _beside_taken, _beside_unsaved_said, _beside_left_unread
+    not come back from it; one Zimi cannot read stays as it is. Until the
+    records are saved it stays as it is, for the next start. Says so once a
+    run. Callers hold _download_lock."""
     if beside is None:
         return
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
     said = _said_of_beside(beside, added)
     if not written:
-        if not _beside_unsaved_said:
-            _beside_unsaved_said = True
+        if not _beside_run.unsaved_said:
+            _beside_run.unsaved_said = True
             log.warning("%s, which could not be saved: it stays for the next start", said)
         return
-    _beside_taken = True
+    _beside_run.taken = True
     err = None
     if _all_saved(beside, records):
         try:
@@ -1943,13 +1952,13 @@ def _settle_beside(beside, added, records, written):
         else:
             said += ", and is deleted: downloads.json lists all it does"
     else:
-        copy, err = _move_to_copy(path, beside.filenames)
+        copy, err = _move_aside_as_copy(path, beside.filenames)
         if copy:
             said += ", and is kept as %s" % copy
     if err and beside.kind != _READ:
         # What it lists may still be recovered by hand: it stays, and, as
         # Zimi cannot tell which partials it names, keeps them all while it does.
-        _beside_left_unread = True
+        _beside_run.left_unread = True
         said += "; it could not be set aside (%s), so it stays as it is" % err
     elif err:
         if _srv._atomic_write_json(path, {"pending": []}):
@@ -1973,39 +1982,62 @@ def _keep_beside_before_saving_over_it(beside, added, records):
         return
     # One it cannot read is moved, as it cannot be copied (a directory).
     # One that cannot be copied stays as it is, for a save that may fail.
-    copy, err = _move_to_copy(path, beside.filenames, keep_original=beside.kind == _READ)
+    if beside.kind == _READ:
+        copy, err = _copy_aside(path, beside.filenames)
+    else:
+        copy, err = _move_aside_as_copy(path, beside.filenames)
     if copy:
         log.warning("%s, and is kept as %s", said, copy)
     else:
         log.warning("%s, and could not be kept as a copy (%s)", said, err)
 
 
-def _move_to_copy(path, filenames, keep_original=False):
+def _move_aside_as_copy(path, filenames):
     """Move the pending downloads file at `path` (`filenames`: what its
-    records name, None when it could not be parsed) aside as a copy (with
-    `keep_original`, copy it, leaving it where it is), and delete the oldest
-    copies beyond the last COPIES_KEPT. Returns (the copy's name, None), or
-    (None, the error's name) when it cannot be set aside.
+    records name, None when it could not be parsed) aside as a copy, and
+    delete the oldest copies beyond the last COPIES_KEPT. Returns (the
+    copy's name, None), or (None, the error's name) when it cannot be moved.
     """
     data = _srv.ZIMI_DATA_DIR
-    _load_copies()  # those named in the future renamed first, so this one is the newest
-    copy = _new_copy_name(data)
+    copy = _name_for_a_copy(data)
+    try:
+        os.replace(path, os.path.join(data, copy))
+    except OSError as e:
+        return None, type(e).__name__
+    return _kept_as_copy(data, copy, filenames)
+
+
+def _copy_aside(path, filenames):
+    """Copy the pending downloads file at `path` (`filenames`: as
+    _move_aside_as_copy) aside, leaving it where it is, and delete the
+    oldest copies beyond the last COPIES_KEPT. Returns (the copy's name,
+    None), or (None, the error's name) when it cannot be copied."""
+    data = _srv.ZIMI_DATA_DIR
+    copy = _name_for_a_copy(data)
     # A copy is written under a name no copy has first, so one cut short
     # (a full disk) never counts as one.
     copying = os.path.join(data, copy + ".part")
     try:
-        if keep_original:
-            shutil.copyfile(path, copying)
-            os.replace(copying, os.path.join(data, copy))
-        else:
-            os.replace(path, os.path.join(data, copy))
+        shutil.copyfile(path, copying)
+        os.replace(copying, os.path.join(data, copy))
     except OSError as e:
-        if keep_original:
-            try:
-                os.remove(copying)
-            except OSError:
-                pass
+        try:
+            os.remove(copying)
+        except OSError:
+            pass
         return None, type(e).__name__
+    return _kept_as_copy(data, copy, filenames)
+
+
+def _name_for_a_copy(data):
+    """A name for a copy set aside now, newer than every copy in `data`."""
+    _load_copies()  # those named in the future renamed first, so this one is the newest
+    return _new_copy_name(data)
+
+
+def _kept_as_copy(data, copy, filenames):
+    """Note the copy just set aside as `copy`, and delete the oldest copies
+    beyond the last COPIES_KEPT; (its name, None)."""
     _copy_set_aside(copy, filenames)
     _prune_copies(data)
     return copy, None
@@ -2153,6 +2185,13 @@ def _stat(path):
         return None
 
 
+def _over_stamp(loaded):
+    """What a downloads.json.new saved over the downloads.json Zimi read as
+    `loaded` (a _Loaded) records of it ("over"), to tell at a later start
+    whether that file is still as it was."""
+    return list(_identity(loaded.seen))
+
+
 def _identity(seen):
     """Which file `seen` (what os.stat said, or None) describes: a save
     replaces the file with a new one, so this changes with every save."""
@@ -2187,7 +2226,7 @@ def classify_partials():
     copied, keep_every = _kept_by_copies()
     # What it lists is not known just now, or a copy or a file left in place
     # may list any of them.
-    keep_all = listed is None or keep_every or _pending_file == _BESIDE or _beside_left_unread
+    keep_all = listed is None or keep_every or _pending_file == _BESIDE or _beside_run.left_unread
     wanted |= (listed or set()) | copied
 
     protected, orphaned = [], []

@@ -1361,6 +1361,19 @@ def test_a_directory_beside_a_file_that_cannot_be_set_aside_is_moved_aside_for_t
     assert (data / _the_copy(data)).is_dir()
 
 
+def _refuse_deleting(monkeypatch, name):
+    """Deleting the file called `name` fails (as when another program has it
+    open on Windows); every other delete works."""
+    real_remove = os.remove
+
+    def refusing_remove(path, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == name:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", refusing_remove)
+
+
 def _said_of_the_list_beside(caplog):
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("downloads.json.new")]
 
@@ -1375,14 +1388,7 @@ def test_a_list_beside_that_cannot_be_deleted_once_it_took_the_files_place_is_sa
 
     data = _in_process(tmp_path, monkeypatch, None)
     (data / "downloads.json.new").write_text(json.dumps({"pending": [_record()]}), encoding="utf-8")
-    real_remove = os.remove
-
-    def refusing_remove(path, *args, **kwargs):
-        if os.path.basename(os.fspath(path)) == "downloads.json.new":
-            raise PermissionError(13, "Permission denied", os.fspath(path))
-        return real_remove(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "remove", refusing_remove)
+    _refuse_deleting(monkeypatch, "downloads.json.new")
     monkeypatch.setenv("ZIMI_OFFLINE", "1")
     with caplog.at_level(logging.WARNING, logger="zimi"):
         assert lib.resume_pending_downloads() == 0
@@ -1624,7 +1630,6 @@ def test_starts_beside_a_file_that_cannot_be_set_aside_make_no_copy_for_what_cha
         _let_go(gate, held)
 
 
-
 @pytest.mark.parametrize(
     "saved_days_before",
     [0, pytest.param(5, marks=pytest.mark.skipif(sys.platform == "win32", reason="a move changes no time on Windows"))],
@@ -1774,19 +1779,6 @@ def test_a_list_beside_older_than_downloads_json_gives_way_to_its_record_and_is_
     with open(data / "downloads.json", encoding="utf-8") as f:
         assert [(it["filename"], it["size_bytes"]) for it in json.load(f)["pending"]] == [("b_2026-01.zim", 1000)]
     assert sorted(os.listdir(data)) == ["downloads.json"]
-
-
-def _refuse_deleting(monkeypatch, name):
-    """Deleting the file called `name` fails (as when another program has it
-    open on Windows); every other delete works."""
-    real_remove = os.remove
-
-    def refusing_remove(path, *args, **kwargs):
-        if os.path.basename(os.fspath(path)) == name:
-            raise PermissionError(13, "Permission denied", os.fspath(path))
-        return real_remove(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "remove", refusing_remove)
 
 
 def test_a_list_beside_downloads_json_now_holds_all_of_that_cannot_be_deleted_is_emptied(
