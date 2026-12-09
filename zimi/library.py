@@ -1364,9 +1364,14 @@ COPIES_KEPT = 3
 UNPARSED_COPY_KEEPS_PARTIALS_SECONDS = 7 * 86400
 # The clock copies are named and aged by.
 _clock = time.time
-# A copy named up to this far after both that clock and its file's own time
-# keeps its name; one named later is renamed for now (_load_copies).
+# With that clock right, a copy named up to this far after it keeps its
+# name; one named later is renamed for now (_load_copies).
 _COPY_CLOCK_SLACK_SECONDS = 86400
+# A clock earlier than this (2026-12-01, before this Zimi was released) is
+# behind: a device that starts before its clock is set (1970). A copy's own
+# file times cannot tell: one set aside while the clock was ahead has them
+# as far ahead as its name.
+_CLOCK_FLOOR = calendar.timegm((2026, 12, 1, 0, 0, 0))
 
 # Which file holds the pending downloads this run: None until a read has
 # judged downloads.json (the next read is then a startup read), _PENDING, or
@@ -2107,15 +2112,16 @@ def _filenames_in_copy(path):
 
 def _load_copies():
     """Read the copies set aside into _copies, once a run (until
-    _forget_pending_file). One named more than a day later than both Zimi's
-    clock and the time its file was last changed (a clock that was wrong
-    when it was set aside) is renamed for now, so it keeps partials no
-    longer than 7 days from when Zimi first found it, and is pruned as the
-    copy it is; when it cannot be renamed, it counts as set aside now, this
-    run, and the log says so. Any other named for a time later than Zimi's
-    clock keeps its name: its file may say the clock is behind (a device
-    that starts before its clock is set), or it is less than a day ahead;
-    it counts as set aside no later than now or its file's time."""
+    _forget_pending_file). With Zimi's clock right (not before
+    _CLOCK_FLOOR), one named more than a day later than it (a clock that
+    was ahead when it was set aside) is renamed for now, so it keeps
+    partials no longer than 7 days from when Zimi first found it, and is
+    pruned as the copy it is; when it cannot be renamed, it counts as set
+    aside now, this run, and the log says so. One named less than a day
+    ahead keeps its name, and counts as set aside now. With the clock
+    behind (a device that starts before its clock is set), none is
+    renamed: one named for a time later than the clock counts as set aside
+    no later than now or its file's time."""
     global _copies
     with _copies_lock:
         if _copies is not None:
@@ -2126,13 +2132,15 @@ def _load_copies():
         except OSError:
             names = []
         now = _clock()
+        clock_right = now >= _CLOCK_FLOOR
         _copies = {}
         for when, name in sorted((_copy_set_aside_at(n), n) for n in names if _copy_set_aside_at(n)):
             filenames = _filenames_in_copy(os.path.join(data, name))
             at = when[0]
-            changed = _changed_at(os.path.join(data, name))
-            if at > now and at - max(now, changed) <= _COPY_CLOCK_SLACK_SECONDS:
-                at = min(at, max(now, changed))
+            if at > now and not clock_right:
+                at = min(at, max(now, _changed_at(os.path.join(data, name))))
+            elif at > now and at - now <= _COPY_CLOCK_SLACK_SECONDS:
+                at = now
             elif at > now:
                 at = now
                 renamed = _new_copy_name(data)

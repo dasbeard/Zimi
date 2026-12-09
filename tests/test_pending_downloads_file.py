@@ -1684,10 +1684,9 @@ def test_a_copy_set_aside_before_a_start_with_the_clock_behind_keeps_its_name_an
 
 
 @pytest.mark.parametrize("ahead, renamed", [(2 * 86400, True), (12 * 3600, False)], ids=["2 days", "12 hours"])
-def test_only_a_copy_named_more_than_a_day_ahead_of_now_and_of_its_file_is_renamed(
-    tmp_path, monkeypatch, ahead, renamed
-):
-    # Either way it keeps every partial no longer than 7 days from now.
+def test_only_a_copy_named_more_than_a_day_ahead_of_now_is_renamed(tmp_path, monkeypatch, ahead, renamed):
+    # Set aside with the clock that far ahead (its file's times too). Either
+    # way it keeps every partial no longer than 7 days from now.
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
@@ -1695,11 +1694,50 @@ def test_only_a_copy_named_more_than_a_day_ahead_of_now_and_of_its_file_is_renam
     start = now[0]
     name = _copy_name(start + ahead)
     (data / name).write_bytes(b"{not json")
+    os.utime(data / name, (start + ahead, start + ahead))
     lib.classify_partials()
     assert _copies(data) == [_copy_name(start) if renamed else name]
     now[0] = start + 7 * 86400 + 1
     protected, orphaned = lib.classify_partials()
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
+
+def test_a_copy_set_aside_with_the_clock_ahead_is_renamed_once_the_clock_is_right(tmp_path, monkeypatch):
+    # The clock was 30 days ahead when downloads.json was set aside: the copy's
+    # name and its file's times are 30 days ahead. Once the clock is right, it
+    # is renamed for now, and keeps every partial no longer than 7 days.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b"{not json", ["other_2026-01.zim.tmp"])
+    start = int(time.time())
+    now = _fake_clock(monkeypatch, at=start + 30 * 86400)
+    lib.classify_partials()  # the startup sweep sets it aside
+    ahead = _the_copy(data)
+    assert ahead == _copy_name(start + 30 * 86400)
+    os.utime(data / ahead, (now[0], now[0]))  # as that clock left it
+    now[0] = start
+    _restart(monkeypatch)
+    protected, orphaned = lib.classify_partials()
+    assert _copies(data) == [_copy_name(start)], "the copy kept its name from the clock that was ahead"
+    assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == []
+    now[0] = start + 7 * 86400 + 1
+    protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
+
+def test_copies_set_aside_with_the_clock_ahead_never_push_out_a_copy_just_set_aside(tmp_path, monkeypatch):
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b"{not json")
+    start = int(time.time())
+    for days in (10, 20, 30):
+        name = _copy_name(start + days * 86400)
+        (data / name).write_bytes(b"not json %d" % days)
+        os.utime(data / name, (start + days * 86400, start + days * 86400))
+    _fake_clock(monkeypatch, at=start)
+    lib.classify_partials()  # the startup sweep sets downloads.json aside
+    assert b"{not json" in [(data / c).read_bytes() for c in _copies(data)], "the copy just set aside was deleted"
+    assert len(_copies(data)) == 3
 
 
 @pytest.mark.parametrize("found", ["not JSON", "no permission"])
