@@ -1463,3 +1463,56 @@ def test_the_startup_sweep_saves_what_the_list_beside_adds_before_any_resume(tmp
     _a_list_saved_beside(data)
     lib.classify_partials()  # the startup sweep
     assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+
+
+def _disk_full_while_copying(monkeypatch):
+    """Copying a file fails part-way, as on a full disk: half of it is
+    written, then ENOSPC. Returns a function that frees the disk again."""
+    import shutil
+
+    real_copyfile = shutil.copyfile
+
+    def half_then_full(src, dst, *args, **kwargs):
+        with open(src, "rb") as f:
+            body = f.read()
+        with open(dst, "wb") as f:
+            f.write(body[: len(body) // 2])
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), os.fspath(dst))
+
+    monkeypatch.setattr(shutil, "copyfile", half_then_full)
+    return lambda: monkeypatch.setattr(shutil, "copyfile", real_copyfile)
+
+
+def test_a_full_disk_never_loses_what_only_a_list_beside_a_file_that_cannot_be_set_aside_lists(
+    tmp_path, monkeypatch, caplog
+):
+    # downloads.json lists a bad record and cannot be moved, so the start
+    # saves to downloads.json.new itself, after copying it aside. The disk is
+    # full: the copy fails part-way and so does the save. downloads.json.new
+    # stays where it is, as it was, and no half-written copy is left to count
+    # as one of the last 3: the next start resumes what only it lists.
+    import logging
+
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    beside = json.dumps({"pending": [_c_record(), _record(size_bytes="big")]}).encode()
+    (data / "downloads.json.new").write_bytes(beside)
+    _refuse_setting_aside(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    free_copies = _disk_full_while_copying(monkeypatch)
+    free = _disk_full_for_the_pending_downloads(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    assert (data / "downloads.json.new").is_file(), "downloads.json.new was moved aside for a save that failed"
+    assert (data / "downloads.json.new").read_bytes() == beside
+    assert _copies(data) == [], "a half-written copy was left"
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be kept as a copy (OSError)" in said[0], said
+    free()
+    free_copies()
+    _restart(monkeypatch)
+    assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim", "c_2026-01.zim"]
+    assert [(data / c).read_bytes() for c in _copies(data)] == [beside]

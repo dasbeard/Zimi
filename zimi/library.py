@@ -1925,9 +1925,9 @@ def _keep_beside_before_saving_over_it(beside, added, records):
     if _all_saved(beside, records):
         log.warning("%s, and is saved again with it", said)
         return
-    copy, err = _move_to_copy(path, beside.filenames, keep_original=True)
-    if not copy:
-        copy, err = _move_to_copy(path, beside.filenames)
+    # One it cannot read is moved, as it cannot be copied (a directory).
+    # One that cannot be copied stays as it is, for a save that may fail.
+    copy, err = _move_to_copy(path, beside.filenames, keep_original=beside.kind == _READ)
     if copy:
         log.warning("%s, and is kept as %s", said, copy)
     else:
@@ -1944,12 +1944,21 @@ def _move_to_copy(path, filenames, keep_original=False):
     data = _srv.ZIMI_DATA_DIR
     _load_copies()  # those named in the future renamed first, so this one is the newest
     copy = _new_copy_name(data)
+    # A copy is written under a name no copy has first, so one cut short
+    # (a full disk) never counts as one.
+    copying = os.path.join(data, copy + ".part")
     try:
         if keep_original:
-            shutil.copyfile(path, os.path.join(data, copy))
+            shutil.copyfile(path, copying)
+            os.replace(copying, os.path.join(data, copy))
         else:
             os.replace(path, os.path.join(data, copy))
     except OSError as e:
+        if keep_original:
+            try:
+                os.remove(copying)
+            except OSError:
+                pass
         return None, type(e).__name__
     _copy_set_aside(copy, filenames)
     _prune_copies(data)
