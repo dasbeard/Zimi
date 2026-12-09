@@ -1180,6 +1180,8 @@ def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_li
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": listed}).encode(), ["c_2026-01.zim.tmp"])
+    then = time.time() - 3600  # saved before the list beside it, even where file times are coarse
+    os.utime(data / "downloads.json", (then, then))
     beside = _a_list_saved_beside(data)
     monkeypatch.setenv("ZIMI_OFFLINE", "1")  # each waits, saved, for a run that may use the internet
     with caplog.at_level(logging.INFO, logger="zimi"):
@@ -1359,6 +1361,23 @@ def test_a_directory_beside_a_file_that_cannot_be_set_aside_is_moved_aside_for_t
     assert lib.resume_pending_downloads() == 0
     assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
     assert (data / _the_copy(data)).is_dir()
+
+
+def test_a_list_beside_saved_at_the_same_time_as_downloads_json_gives_way_to_its_record(tmp_path, monkeypatch):
+    # Saved in the same tick (file times are coarse on some file systems):
+    # for a download both list, downloads.json's record goes.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    _a_list_saved_beside(data)
+    then = time.time() - 3600
+    for name in ("downloads.json", "downloads.json.new"):
+        os.utime(data / name, (then, then))
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    with open(data / "downloads.json", encoding="utf-8") as f:
+        saved = json.load(f)["pending"]
+    assert [(it["filename"], it["size_bytes"]) for it in saved] == [("b_2026-01.zim", 1000), ("c_2026-01.zim", 1000)]
 
 
 def _refuse_deleting(monkeypatch, name):
