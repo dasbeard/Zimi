@@ -1849,17 +1849,20 @@ def test_a_download_cancelled_beside_a_file_that_cannot_be_set_aside_does_not_co
     assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
 
 
-def test_a_download_cancelled_beside_a_file_zimi_could_not_read_does_not_come_back_once_it_can(tmp_path, monkeypatch):
-    # A start could not read downloads.json, nor set it aside, and went by
-    # the list beside it (b and c), saved there again once c was cancelled.
-    # The next start can read downloads.json, unchanged: the list beside it
-    # is the newer, so c does not come back.
+def test_a_download_cancelled_while_zimi_could_not_read_the_file_does_not_come_back_once_it_can(tmp_path, monkeypatch):
+    # downloads.json lists b, c and a bad record, and cannot be set aside: a
+    # start saves b and c beside it. The next start cannot read it, goes by
+    # the list beside it, and c is cancelled. At the start after that it can
+    # be read again, unchanged: the list beside it is still the newer, so c
+    # does not come back.
     import zimi.library as lib
 
-    listed = json.dumps({"pending": [_other_record(), _c_record()]}).encode()
+    listed = json.dumps({"pending": [_other_record(), _c_record(), _record(size_bytes="big")]}).encode()
     data = _in_process(tmp_path, monkeypatch, listed)
-    (data / "downloads.json.new").write_bytes(listed)
     _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    _restart(monkeypatch)
     _refuse_opening(monkeypatch, _os_error(errno.EACCES))
     _held_for_the_download_window(monkeypatch)
     lib.resume_pending_downloads()
@@ -1871,7 +1874,59 @@ def test_a_download_cancelled_beside_a_file_zimi_could_not_read_does_not_come_ba
     _held_for_the_download_window(monkeypatch)
     lib.resume_pending_downloads()
     assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
-    assert _saved_filenames(data) == ["b_2026-01.zim"]
+    assert (data / "downloads.json").read_bytes() == listed
+
+
+def test_a_download_only_downloads_json_lists_is_not_lost_when_the_list_beside_it_could_not_be_saved_at_startup(
+    tmp_path, monkeypatch
+):
+    # downloads.json lists a (and a bad record) and cannot be moved; the list
+    # beside it lists b. The disk is full at the startup sweep, so the list
+    # with both is not saved, and the resume goes by downloads.json.new (b).
+    # A save later in the run, once there is room, has no a: it must not
+    # stand in for downloads.json, so the next start still resumes a.
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_record(), _record(filename="bad_2026-01.zim", url=[1])]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    (data / "downloads.json.new").write_text(json.dumps({"pending": [_other_record()]}), encoding="utf-8")
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    free = _disk_full_for_the_pending_downloads(monkeypatch, "downloads.json.new")
+    lib.classify_partials()  # the startup sweep
+    lib.resume_pending_downloads()
+    free()
+    lib._save_pending_downloads()
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert sorted(q["filename"] for q in lib._download_queue) == ["a_2026-01.zim", "b_2026-01.zim"], "a was lost"
+
+
+def test_a_start_going_by_the_list_saved_over_downloads_json_says_it_goes_by_it_in_its_place(
+    tmp_path, monkeypatch, caplog
+):
+    # c was cancelled the run before: the log says the list beside
+    # downloads.json is used in its place, not that it adds nothing to it.
+    import logging
+
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _c_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    (c_id,) = [q["id"] for q in lib._download_queue if q["filename"] == "c_2026-01.zim"]
+    assert lib._cancel_download(c_id)[0] == "removed"
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        lib.resume_pending_downloads()
+    (said,) = _said_of_the_list_beside(caplog)
+    assert said.startswith("downloads.json.new is used in place of downloads.json, the list it was saved over"), said
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
 
 
 def test_a_list_beside_older_than_downloads_json_gives_way_to_its_record_and_is_deleted(tmp_path, monkeypatch):

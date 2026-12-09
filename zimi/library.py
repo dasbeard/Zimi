@@ -1819,8 +1819,9 @@ def _set_aside(path, loaded, at_startup):
     if kind != _MISSING:
         copy = _move_aside_as_copy(path, loaded.filenames)[0]
     moved = kind == _MISSING or copy is not None
-    if kind != _MISSING and not moved:
-        # What downloads.json.new holds from now on is newer than this file.
+    if not moved:
+        # What downloads.json.new holds from now on is newer than this file:
+        # the records it is saved with hold all this file's good ones.
         _beside_run.over = _over_stamp(loaded)
     if beside_file is not None and not moved:
         # The list is saved to downloads.json.new itself.
@@ -1830,10 +1831,20 @@ def _set_aside(path, loaded, at_startup):
         on_beside = _load_pending(os.path.join(data, _BESIDE))
         if on_beside.kind == _READ:
             beside = records = list(on_beside.records)
+            if kind == _REFUSED and not moved:
+                # Zimi cannot tell what this file lists: the list beside it
+                # stands in for it only where it already did (saved over it
+                # as it may still be).
+                _beside_run.over = on_beside.over
     _pending_file = _PENDING if moved else _BESIDE
     if kind == _MISSING and beside is None:
         return []
     written = _write_pending_downloads(also=records)
+    if not written and kind == _READ:
+        # This file's records live only in memory now (the resume goes by
+        # the list beside it as it is): no later save this run, without
+        # them, may stand in for it.
+        _beside_run.over = None
     if beside_file is not None and moved:
         _settle_beside(beside_file, added, records, written)
     # Its list now in downloads.json, the one beside it goes. (After startup
@@ -1881,17 +1892,16 @@ def _take_in_beside(loaded):
     aside: its `over`) is newer than all of it, and is what the start goes
     by on its own: a download only downloads.json lists was finished or
     cancelled since. Returns (the records the start goes by, what is beside
-    it: a _Loaded, or None when nothing is, how many downloads it adds). Once
+    it: a _Loaded, or None when nothing is, how many downloads it adds, or
+    None when it is used in downloads.json's place). Once
     they are saved, _settle_beside deals with the list beside it. Callers
     hold _download_lock."""
     own = list(loaded.records)
     beside = _load_pending(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     if beside.kind == _MISSING:
         return own, None, 0
-    if beside.kind == _READ and _is_over(beside.over, loaded):
-        records = []
-    else:
-        records = list(own)
+    in_place = beside.kind == _READ and _is_over(beside.over, loaded)
+    records = [] if in_place else list(own)
     newer = beside.kind == _READ and beside.seen.st_mtime_ns > loaded.seen.st_mtime_ns
     index_of = {it.get("filename"): i for i, it in enumerate(records)}
     added_from_beside = set()
@@ -1905,6 +1915,8 @@ def _take_in_beside(loaded):
             records.append(it)
         elif newer:
             records[index_of[filename]] = it
+    if in_place:
+        return records, beside, None
     listed = {it.get("filename") for it in own}
     return records, beside, sum(1 for it in records if it.get("filename") not in listed)
 
@@ -1920,10 +1932,13 @@ def _all_saved(beside, records):
 
 def _said_of_beside(beside, added):
     """What the log says downloads.json.new (`beside`) adds to
-    downloads.json (`added` downloads)."""
+    downloads.json (`added` downloads; None: it is used in its place)."""
     if beside.kind != _READ:
         return "downloads.json.new could not be read (%s): it adds nothing to downloads.json" % beside.why
-    said = "downloads.json.new adds %d pending download(s) to downloads.json" % added
+    if added is None:
+        said = "downloads.json.new is used in place of downloads.json, the list it was saved over"
+    else:
+        said = "downloads.json.new adds %d pending download(s) to downloads.json" % added
     if beside.bad:
         said += " and lists %d pending download(s) in a shape Zimi never saves, which do not resume" % beside.bad
     return said
@@ -2198,25 +2213,17 @@ def _over_stamp(loaded):
     """What a downloads.json.new saved over the downloads.json Zimi found
     as `loaded` (a _Loaded, not missing) records of it ("over"), to tell at
     a later start whether that file is still as it was (_is_over): its
-    bytes' sha-256 and size, which a copy or a disk mounted again keeps;
-    for one it could not read, its size and when it was last saved. None
-    for one that is not a file (it never holds a list)."""
-    if loaded.raw is not None:
-        return {"sha256": hashlib.sha256(loaded.raw).hexdigest(), "size": len(loaded.raw)}
-    if loaded.kind == _REFUSED:
-        return {"size": loaded.seen.st_size, "mtime_ns": loaded.seen.st_mtime_ns}
-    return None
+    bytes' sha-256 and size, which a copy or a disk mounted again keeps.
+    None when Zimi could not read its bytes."""
+    if loaded.raw is None:
+        return None
+    return {"sha256": hashlib.sha256(loaded.raw).hexdigest(), "size": len(loaded.raw)}
 
 
 def _is_over(stamp, loaded):
     """Whether `stamp` (an "over" a downloads.json.new was saved with) is
     of downloads.json as Zimi read it now (`loaded`, a _Loaded)."""
-    if not isinstance(stamp, dict) or loaded.raw is None:
-        return False
-    if "sha256" in stamp:
-        return stamp == _over_stamp(loaded)
-    # Saved over a file Zimi could not read, now readable as it was.
-    return stamp == {"size": len(loaded.raw), "mtime_ns": loaded.seen.st_mtime_ns}
+    return isinstance(stamp, dict) and loaded.raw is not None and stamp == _over_stamp(loaded)
 
 
 def _identity(seen):
