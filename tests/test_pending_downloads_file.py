@@ -1774,3 +1774,91 @@ def test_a_list_beside_older_than_downloads_json_gives_way_to_its_record_and_is_
     with open(data / "downloads.json", encoding="utf-8") as f:
         assert [(it["filename"], it["size_bytes"]) for it in json.load(f)["pending"]] == [("b_2026-01.zim", 1000)]
     assert sorted(os.listdir(data)) == ["downloads.json"]
+
+
+def _refuse_deleting(monkeypatch, name):
+    """Deleting the file called `name` fails (as when another program has it
+    open on Windows); every other delete works."""
+    real_remove = os.remove
+
+    def refusing_remove(path, *args, **kwargs):
+        if os.path.basename(os.fspath(path)) == name:
+            raise PermissionError(13, "Permission denied", os.fspath(path))
+        return real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "remove", refusing_remove)
+
+
+def test_a_list_beside_downloads_json_now_holds_all_of_that_cannot_be_deleted_is_emptied(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    (data / "downloads.json.new").write_text(json.dumps({"pending": [_c_record()]}), encoding="utf-8")
+    _refuse_deleting(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+    assert _saved_filenames(data, "downloads.json.new") == []
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be set aside (PermissionError), so Zimi empties it" in said[0], said
+
+
+def test_a_list_beside_zimi_cannot_read_nor_move_before_saving_over_it_is_said(tmp_path, monkeypatch, caplog):
+    # downloads.json lists a bad record and cannot be moved, so the list is
+    # saved to downloads.json.new itself, which Zimi can neither read nor
+    # move aside first.
+    import logging
+
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    (data / "downloads.json.new").write_bytes(b"{not json")
+    _refuse_setting_aside(monkeypatch)
+    _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be kept as a copy (PermissionError)" in said[0], said
+    assert _copies(data) == []
+
+
+def test_a_list_beside_that_cannot_be_deleted_once_it_took_the_files_place_is_said_once_a_run(
+    tmp_path, monkeypatch, caplog
+):
+    # The startup sweep and the resume each read downloads.json at startup.
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, None)
+    (data / "downloads.json.new").write_text(json.dumps({"pending": [_record()]}), encoding="utf-8")
+    _refuse_deleting(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        lib.classify_partials()  # the startup sweep
+        assert lib.resume_pending_downloads() == 0
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be deleted" in said[0], said
+
+
+def test_what_a_list_beside_adds_that_cannot_be_saved_is_said_once_a_run(tmp_path, monkeypatch, caplog):
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    _a_list_saved_beside(data)
+    _disk_full_for_the_pending_downloads(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        lib.classify_partials()  # the startup sweep
+        assert lib.resume_pending_downloads() == 0
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be saved" in said[0], said
