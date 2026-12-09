@@ -1819,17 +1819,64 @@ def test_a_list_beside_downloads_json_now_holds_all_of_that_cannot_be_deleted_is
     assert len(said) == 1 and "could not be set aside (PermissionError), so Zimi empties it" in said[0], said
 
 
-def test_a_list_beside_zimi_cannot_read_nor_move_before_saving_over_it_is_said(tmp_path, monkeypatch, caplog):
+def test_a_list_beside_zimi_cannot_parse_nor_move_is_copied_before_it_is_saved_over(tmp_path, monkeypatch, caplog):
     # downloads.json lists a bad record and cannot be moved, so the list is
-    # saved to downloads.json.new itself, which Zimi can neither read nor
-    # move aside first.
+    # saved to downloads.json.new itself, which Zimi cannot parse nor move:
+    # its bytes are copied aside first, so what it lists can still be
+    # recovered by hand, and the copy keeps every partial for 7 days.
+    import logging
+
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed, ["c_2026-01.zim.tmp"])
+    (data / "downloads.json.new").write_bytes(b"{not json")
+    _refuse_setting_aside(monkeypatch)
+    _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        assert lib.resume_pending_downloads() == 0
+    assert [(data / c).read_bytes() for c in _copies(data)] == [b"{not json"], "its bytes were lost"
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "kept as %s" % _the_copy(data) in said[0], said
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    protected, orphaned = lib.classify_partials()
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0, reason="needs POSIX permissions, not as root")
+def test_a_list_beside_zimi_may_not_read_is_moved_aside_before_it_is_saved_over(tmp_path, monkeypatch):
+    # It cannot be copied, so it is moved aside whole for the list.
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    (data / "downloads.json.new").write_bytes(b"{not json")
+    os.chmod(data / "downloads.json.new", 0)
+    _refuse_setting_aside(monkeypatch)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    try:
+        assert lib.resume_pending_downloads() == 0
+        copy = data / _the_copy(data)
+        os.chmod(copy, 0o600)
+        assert copy.read_bytes() == b"{not json"
+    finally:
+        for name in os.listdir(data):
+            os.chmod(data / name, 0o600)
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+
+
+def test_a_list_beside_zimi_can_neither_copy_nor_move_before_saving_over_it_is_said(tmp_path, monkeypatch, caplog):
+    # downloads.json lists a bad record and cannot be moved, so the list is
+    # saved to downloads.json.new itself, which Zimi can neither copy (a
+    # directory) nor move aside first.
     import logging
 
     import zimi.library as lib
 
     listed = json.dumps({"pending": [_other_record(), _record(size_bytes="big")]}).encode()
     data = _in_process(tmp_path, monkeypatch, listed)
-    (data / "downloads.json.new").write_bytes(b"{not json")
+    (data / "downloads.json.new").mkdir()
     _refuse_setting_aside(monkeypatch)
     _refuse_setting_aside(monkeypatch, "downloads.json.new")
     monkeypatch.setenv("ZIMI_OFFLINE", "1")

@@ -1972,19 +1972,18 @@ def _keep_beside_before_saving_over_it(beside, added, records):
     """With downloads.json left in place, the records the start goes by
     (`records`, with the `added` downloads the list beside it adds) are
     saved to downloads.json.new itself: unless they hold all it lists, it is
-    copied aside first (moved, when it cannot be read), so the partials it
-    names stay while the copy is kept. Says so once. Callers hold
-    _download_lock."""
+    copied aside first, byte for byte (moved, when it cannot be copied: a
+    directory, or a file Zimi may not read), so the partials it names stay
+    while the copy is kept. Says so once. Callers hold _download_lock."""
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
     said = _said_of_beside(beside, added)
     if _all_saved(beside, records):
         log.warning("%s, and is saved again with it", said)
         return
-    # One it cannot read is moved, as it cannot be copied (a directory).
-    # One that cannot be copied stays as it is, for a save that may fail.
-    if beside.kind == _READ:
-        copy, err = _copy_aside(path, beside.filenames)
-    else:
+    # One that cannot be copied otherwise (a full disk) stays as it is, for
+    # a save that may fail.
+    copy, err = _copy_aside(path, beside.filenames)
+    if err and (beside.kind == _REFUSED or not stat.S_ISREG(beside.seen.st_mode)):
         copy, err = _move_aside_as_copy(path, beside.filenames)
     if copy:
         log.warning("%s, and is kept as %s", said, copy)
