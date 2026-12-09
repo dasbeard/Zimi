@@ -1559,6 +1559,19 @@ def test_a_full_disk_never_loses_what_only_a_list_beside_a_file_that_cannot_be_s
     assert [(data / c).read_bytes() for c in _copies(data)] == [beside]
 
 
+def test_a_copy_cut_short_by_a_crash_is_deleted_at_the_next_start(tmp_path, monkeypatch):
+    # Zimi stopped while copying downloads.json.new aside: the part written
+    # is no copy, and the next start deletes it (only that).
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}')
+    part = _copy_name(time.time() - 86400) + ".part"
+    (data / part).write_bytes(b'{"pending": [')
+    (data / "downloads.json.corrupt-notes.part").write_bytes(b"not Zimi's")
+    lib.classify_partials()
+    assert sorted(os.listdir(data)) == ["downloads.json", "downloads.json.corrupt-notes.part"]
+
+
 def _in_an_older_shape(record):
     """`record` as an older Zimi saved it: no piece checks, download mirror
     or probe results."""

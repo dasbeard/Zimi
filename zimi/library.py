@@ -2136,7 +2136,9 @@ def _load_copies():
     ahead keeps its name, and counts as set aside now. With the clock
     behind (a device that starts before its clock is set), none is
     renamed: one named for a time later than the clock counts as set aside
-    no later than now or its file's time."""
+    no later than now or its file's time. A copy cut short (Zimi stopped
+    while writing it, under its name and ".part": _copy_aside) is deleted;
+    none is written before this, the run's first look."""
     global _copies
     with _copies_lock:
         if _copies is not None:
@@ -2146,6 +2148,9 @@ def _load_copies():
             names = os.listdir(data)
         except OSError:
             names = []
+        for name in names:
+            if name.endswith(".part") and _copy_set_aside_at(name[: -len(".part")]):
+                _delete_cut_short(os.path.join(data, name))
         now = _clock()
         clock_right = now >= _CLOCK_FLOOR
         _copies = {}
@@ -2171,6 +2176,14 @@ def _load_copies():
                     log.info("%s is named for a time after now: it is renamed %s", name, renamed)
                     name = renamed
             _copies[name] = (filenames, at)
+
+
+def _delete_cut_short(path):
+    """Delete the copy cut short at `path` (a directory there stays)."""
+    try:
+        os.remove(path)
+    except OSError as e:
+        log.debug("Copy cut short %s not deleted: %s", os.path.basename(path), type(e).__name__)
 
 
 def _changed_at(path):
