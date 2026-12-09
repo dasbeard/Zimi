@@ -1862,3 +1862,18 @@ def test_what_a_list_beside_adds_that_cannot_be_saved_is_said_once_a_run(tmp_pat
         assert lib.resume_pending_downloads() == 0
     said = _said_of_the_list_beside(caplog)
     assert len(said) == 1 and "could not be saved" in said[0], said
+
+
+def test_a_list_beside_with_a_bad_record_is_kept_as_a_copy_though_downloads_json_lists_all_else_it_does(
+    tmp_path, monkeypatch
+):
+    # The bad record can still be recovered by hand from the copy.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    beside = ('{"pending": [' + json.dumps(_c_record()) + ', "1"]}').encode()
+    (data / "downloads.json.new").write_bytes(beside)
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    assert _saved_filenames(data) == ["b_2026-01.zim", "c_2026-01.zim"]
+    assert [(data / c).read_bytes() for c in _copies(data)] == [beside]
