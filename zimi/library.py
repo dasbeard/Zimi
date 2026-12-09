@@ -1377,6 +1377,9 @@ _pending_file = None
 _beside_taken = False
 # Whether this run has said it could not save what downloads.json.new adds.
 _beside_unsaved_said = False
+# Whether a downloads.json.new Zimi could neither read nor set aside is left
+# in place this run: it keeps every partial while it is.
+_beside_left_unread = False
 
 # The copies set aside, by name: (the filenames their records name, or None
 # when Zimi could not parse the copy; when it was set aside). Read from disk
@@ -1399,9 +1402,9 @@ def _pending_downloads_path():
 def _forget_pending_file():
     """Forget what this run knows about downloads.json and its copies (as a
     restart does)."""
-    global _pending_file, _copies, _beside_taken, _beside_unsaved_said
+    global _pending_file, _copies, _beside_taken, _beside_unsaved_said, _beside_left_unread
     _pending_file = None
-    _beside_taken = _beside_unsaved_said = False
+    _beside_taken = _beside_unsaved_said = _beside_left_unread = False
     with _copies_lock:
         _copies = None
 
@@ -1885,9 +1888,9 @@ def _settle_beside(beside, added, records, written):
     aside as a copy, so the partials it names stay while the copy is kept,
     or deleted when downloads.json lists everything it does. One that cannot
     be moved is emptied, so a download cancelled or finished this run does
-    not come back from it. Until the records are saved it stays as it is,
+    not come back from it; one Zimi cannot read stays as it is. Until the records are saved it stays as it is,
     for the next start. Says so once a run. Callers hold _download_lock."""
-    global _beside_taken, _beside_unsaved_said
+    global _beside_taken, _beside_unsaved_said, _beside_left_unread
     if beside is None:
         return
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
@@ -1910,7 +1913,12 @@ def _settle_beside(beside, added, records, written):
         copy, err = _move_to_copy(path, beside.filenames)
         if copy:
             said += ", and is kept as %s" % copy
-    if err:
+    if err and beside.kind != _READ:
+        # What it lists may still be recovered by hand: it stays, and, as
+        # Zimi cannot tell which partials it names, keeps them all while it does.
+        _beside_left_unread = True
+        said += "; it could not be set aside (%s), so it stays as it is" % err
+    elif err:
         if _srv._atomic_write_json(path, {"pending": []}):
             said += "; it could not be set aside (%s), so Zimi empties it" % err
         else:
@@ -2146,7 +2154,7 @@ def classify_partials():
     copied, keep_every = _kept_by_copies()
     # What it lists is not known just now, or a copy or a file left in place
     # may list any of them.
-    keep_all = listed is None or keep_every or _pending_file == _BESIDE
+    keep_all = listed is None or keep_every or _pending_file == _BESIDE or _beside_left_unread
     wanted |= (listed or set()) | copied
 
     protected, orphaned = [], []

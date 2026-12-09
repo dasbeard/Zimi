@@ -1672,3 +1672,31 @@ def test_only_a_copy_named_more_than_a_day_ahead_of_now_and_of_its_file_is_renam
     now[0] = start + 7 * 86400 + 1
     protected, orphaned = lib.classify_partials()
     assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
+
+@pytest.mark.parametrize("found", ["not JSON", "no permission"])
+def test_a_list_beside_zimi_cannot_read_nor_set_aside_stays_and_keeps_every_partial_while_it_does(
+    tmp_path, monkeypatch, caplog, found
+):
+    # Not emptied: what it lists may still be recovered by hand, and as Zimi
+    # cannot tell which partials it names, it keeps them all while it stays.
+    import logging
+
+    import zimi.library as lib
+
+    _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode(), ["c_2026-01.zim.tmp"])
+    data = tmp_path / "data"
+    (data / "downloads.json.new").write_bytes(b"{not json")
+    if found == "no permission":
+        _refuse_opening(monkeypatch, _os_error(errno.EACCES), which=lambda path: str(path).endswith(".new"))
+    _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    now = _fake_clock(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        lib.classify_partials()  # the startup sweep
+    assert (data / "downloads.json.new").read_bytes() == b"{not json"
+    assert _saved_filenames(data) == ["b_2026-01.zim"]
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be set aside (PermissionError), so it stays as it is" in said[0], said
+    now[0] += 30 * 86400
+    protected, orphaned = lib.classify_partials()
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
