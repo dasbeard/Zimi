@@ -1942,6 +1942,49 @@ def test_a_start_going_by_the_list_saved_over_downloads_json_says_it_goes_by_it_
     assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
 
 
+def test_a_download_added_by_hand_to_downloads_json_saved_over_resumes(tmp_path, monkeypatch):
+    # downloads.json cannot be set aside, and the list beside it is saved
+    # over it. Someone then adds d to downloads.json by hand: it is no longer
+    # the file that list was saved over, so the next start adds d.
+    import zimi.library as lib
+
+    bad = _record(size_bytes="big")
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record(), bad]}).encode())
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    d = _record(url="https://download.kiwix.org/zim/d_2026-01.zim.meta4", filename="d_2026-01.zim")
+    with open(data / "downloads.json", "w", encoding="utf-8") as f:
+        json.dump({"pending": [_other_record(), d, bad]}, f)
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert sorted(q["filename"] for q in lib._download_queue) == ["b_2026-01.zim", "d_2026-01.zim"], "d was lost"
+
+
+def test_a_download_changed_by_hand_in_downloads_json_saved_over_keeps_the_change(tmp_path, monkeypatch):
+    # As above, but the edit keeps the file's size (b's size 1000 made 2000):
+    # its bytes differ, so it is not the file that list was saved over, and
+    # its record, saved later, wins.
+    import zimi.library as lib
+
+    bad = _record(size_bytes="big")
+    listed = json.dumps({"pending": [_other_record(), bad]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    edited = json.dumps({"pending": [_other_record(size_bytes=2000), bad]}).encode()
+    assert len(edited) == len(listed)
+    (data / "downloads.json").write_bytes(edited)
+    then = time.time() + 60  # saved after the list beside it
+    os.utime(data / "downloads.json", (then, then))
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert [(q["filename"], q["size_bytes"]) for q in lib._download_queue] == [("b_2026-01.zim", 2000)]
+
+
 def test_a_list_beside_older_than_downloads_json_gives_way_to_its_record_and_is_deleted(tmp_path, monkeypatch):
     # Left from an earlier run, it was saved before downloads.json: for a
     # download both list, downloads.json's record is the newer.
