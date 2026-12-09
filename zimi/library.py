@@ -1364,6 +1364,9 @@ COPIES_KEPT = 3
 UNPARSED_COPY_KEEPS_PARTIALS_SECONDS = 7 * 86400
 # The clock copies are named and aged by.
 _clock = time.time
+# A copy named up to this far after both that clock and its file's own time
+# keeps its name; one named later is renamed for now (_load_copies).
+_COPY_CLOCK_SLACK_SECONDS = 86400
 
 # Which file holds the pending downloads this run: None until a read has
 # judged downloads.json (the next read is then a startup read), _PENDING, or
@@ -2030,11 +2033,15 @@ def _filenames_in_copy(path):
 
 def _load_copies():
     """Read the copies set aside into _copies, once a run (until
-    _forget_pending_file). One named for a time later than Zimi's clock (a
-    clock that was wrong when it was set aside) is renamed for now, so it
-    keeps partials no longer than 7 days from when Zimi first found it, and
-    is pruned as the copy it is; when it cannot be renamed, it counts as set
-    aside now, this run, and the log says so."""
+    _forget_pending_file). One named more than a day later than both Zimi's
+    clock and the time its file was last changed (a clock that was wrong
+    when it was set aside) is renamed for now, so it keeps partials no
+    longer than 7 days from when Zimi first found it, and is pruned as the
+    copy it is; when it cannot be renamed, it counts as set aside now, this
+    run, and the log says so. Any other named for a time later than Zimi's
+    clock keeps its name: its file may say the clock is behind (a device
+    that starts before its clock is set), or it is less than a day ahead;
+    it counts as set aside no later than now or its file's time."""
     global _copies
     with _copies_lock:
         if _copies is not None:
@@ -2049,7 +2056,10 @@ def _load_copies():
         for when, name in sorted((_copy_set_aside_at(n), n) for n in names if _copy_set_aside_at(n)):
             filenames = _filenames_in_copy(os.path.join(data, name))
             at = when[0]
-            if at > now:
+            changed = _changed_at(os.path.join(data, name))
+            if at > now and at - max(now, changed) <= _COPY_CLOCK_SLACK_SECONDS:
+                at = min(at, max(now, changed))
+            elif at > now:
                 at = now
                 renamed = _new_copy_name(data)
                 try:
@@ -2064,6 +2074,18 @@ def _load_copies():
                     log.info("%s is named for a time after now: it is renamed %s", name, renamed)
                     name = renamed
             _copies[name] = (filenames, at)
+
+
+def _changed_at(path):
+    """When the file at `path` last changed (its data, or, where the system
+    keeps it, its name: a move), as its own times say; 0 when it cannot be
+    looked at."""
+    try:
+        seen = os.lstat(path)
+    except OSError:
+        return 0
+    # Windows' st_ctime is when the file was made, which a save also is.
+    return max(seen.st_mtime, seen.st_ctime)
 
 
 def _kept_by_copies():

@@ -1619,3 +1619,56 @@ def test_starts_beside_a_file_that_cannot_be_set_aside_make_no_copy_for_what_cha
     finally:
         _let_go(gate, held)
 
+
+
+@pytest.mark.parametrize(
+    "saved_days_before",
+    [0, pytest.param(5, marks=pytest.mark.skipif(sys.platform == "win32", reason="a move changes no time on Windows"))],
+    ids=["saved as it was set aside", "saved days before it was set aside"],
+)
+def test_a_copy_set_aside_before_a_start_with_the_clock_behind_keeps_its_name_and_its_partials(
+    tmp_path, monkeypatch, saved_days_before
+):
+    # A device that starts before its clock is set (1970): a copy set aside
+    # a day ago looks named for the future, but its file says it is not. It
+    # keeps its name, and keeps every partial for 7 days from when it was
+    # set aside, before and after the clock is set, and across a restart.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
+    set_aside = int(time.time()) - 86400
+    name = _copy_name(set_aside)
+    (data / name).write_bytes(b"{not json")
+    saved = set_aside - saved_days_before * 86400  # a move keeps the time the file was last saved
+    os.utime(data / name, (saved, saved))
+    now = _fake_clock(monkeypatch, at=0)
+    for clock in (0, time.time(), "restart", set_aside + 7 * 86400 - 60):
+        if clock == "restart":
+            _restart(monkeypatch)
+        else:
+            now[0] = clock
+        protected, orphaned = lib.classify_partials()
+        assert _copies(data) == [name], "the copy was renamed with the clock at %s" % clock
+        assert [p["filename"] for p in protected] == ["other_2026-01.zim.tmp"] and orphaned == [], clock
+    now[0] = set_aside + 7 * 86400 + 1
+    protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
+
+
+@pytest.mark.parametrize("ahead, renamed", [(2 * 86400, True), (12 * 3600, False)], ids=["2 days", "12 hours"])
+def test_only_a_copy_named_more_than_a_day_ahead_of_now_and_of_its_file_is_renamed(
+    tmp_path, monkeypatch, ahead, renamed
+):
+    # Either way it keeps every partial no longer than 7 days from now.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
+    now = _fake_clock(monkeypatch, at=int(time.time()))
+    start = now[0]
+    name = _copy_name(start + ahead)
+    (data / name).write_bytes(b"{not json")
+    lib.classify_partials()
+    assert _copies(data) == [_copy_name(start) if renamed else name]
+    now[0] = start + 7 * 86400 + 1
+    protected, orphaned = lib.classify_partials()
+    assert protected == [] and [o["filename"] for o in orphaned] == ["other_2026-01.zim.tmp"]
