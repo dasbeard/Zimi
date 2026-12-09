@@ -1703,7 +1703,7 @@ def test_only_a_copy_named_more_than_a_day_ahead_of_now_is_renamed(tmp_path, mon
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["other_2026-01.zim.tmp"])
-    now = _fake_clock(monkeypatch, at=int(time.time()))
+    now = _fake_clock(monkeypatch)
     start = now[0]
     name = _copy_name(start + ahead)
     (data / name).write_bytes(b"{not json")
@@ -1722,7 +1722,7 @@ def test_a_copy_set_aside_with_the_clock_ahead_is_renamed_once_the_clock_is_righ
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, b"{not json", ["other_2026-01.zim.tmp"])
-    start = int(time.time())
+    start = 1_800_000_000  # past _CLOCK_FLOOR, whatever the real clock says
     now = _fake_clock(monkeypatch, at=start + 30 * 86400)
     lib.classify_partials()  # the startup sweep sets it aside
     ahead = _the_copy(data)
@@ -1742,7 +1742,7 @@ def test_copies_set_aside_with_the_clock_ahead_never_push_out_a_copy_just_set_as
     import zimi.library as lib
 
     data = _in_process(tmp_path, monkeypatch, b"{not json")
-    start = int(time.time())
+    start = 1_800_000_000  # past _CLOCK_FLOOR, whatever the real clock says
     for days in (10, 20, 30):
         name = _copy_name(start + days * 86400)
         (data / name).write_bytes(b"not json %d" % days)

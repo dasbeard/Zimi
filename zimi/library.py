@@ -1900,7 +1900,7 @@ def _take_in_beside(loaded):
     beside = _load_pending(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     if beside.kind == _MISSING:
         return own, None, 0
-    in_place = beside.kind == _READ and _is_over(beside.over, loaded)
+    in_place = _is_over(beside.over, loaded)
     records = [] if in_place else list(own)
     newer = beside.kind == _READ and beside.seen.st_mtime_ns > loaded.seen.st_mtime_ns
     index_of = {it.get("filename"): i for i, it in enumerate(records)}
@@ -2042,10 +2042,7 @@ def _copy_aside(path, filenames):
         shutil.copyfile(path, copying)
         os.replace(copying, os.path.join(data, copy))
     except OSError as e:
-        try:
-            os.remove(copying)
-        except OSError:
-            pass
+        _delete_cut_short(copying)
         return None, type(e).__name__
     return _kept_as_copy(data, copy, filenames)
 
@@ -2157,25 +2154,31 @@ def _load_copies():
         for when, name in sorted((_copy_set_aside_at(n), n) for n in names if _copy_set_aside_at(n)):
             filenames = _filenames_in_copy(os.path.join(data, name))
             at = when[0]
-            if at > now and not clock_right:
-                at = min(at, max(now, _changed_at(os.path.join(data, name))))
-            elif at > now and at - now <= _COPY_CLOCK_SLACK_SECONDS:
-                at = now
-            elif at > now:
-                at = now
-                renamed = _new_copy_name(data)
-                try:
-                    os.replace(os.path.join(data, name), os.path.join(data, renamed))
-                except OSError as e:
-                    log.warning(
-                        "%s is named for a time after now and could not be renamed (%s): it counts as set aside now",
-                        name,
-                        type(e).__name__,
-                    )
+            if at > now:
+                if not clock_right:
+                    at = min(at, max(now, _changed_at(os.path.join(data, name))))
                 else:
-                    log.info("%s is named for a time after now: it is renamed %s", name, renamed)
-                    name = renamed
+                    ahead, at = at - now, now
+                    if ahead > _COPY_CLOCK_SLACK_SECONDS:
+                        name = _renamed_for_now(data, name)
             _copies[name] = (filenames, at)
+
+
+def _renamed_for_now(data, name):
+    """Rename the copy called `name`, named for a time after now, for now;
+    its name from now on (the one it had, when it cannot be renamed)."""
+    renamed = _new_copy_name(data)
+    try:
+        os.replace(os.path.join(data, name), os.path.join(data, renamed))
+    except OSError as e:
+        log.warning(
+            "%s is named for a time after now and could not be renamed (%s): it counts as set aside now",
+            name,
+            type(e).__name__,
+        )
+        return name
+    log.info("%s is named for a time after now: it is renamed %s", name, renamed)
+    return renamed
 
 
 def _delete_cut_short(path):
@@ -2236,7 +2239,7 @@ def _over_stamp(loaded):
 def _is_over(stamp, loaded):
     """Whether `stamp` (an "over" a downloads.json.new was saved with) is
     of downloads.json as Zimi read it now (`loaded`, a _Loaded)."""
-    return isinstance(stamp, dict) and loaded.raw is not None and stamp == _over_stamp(loaded)
+    return stamp is not None and stamp == _over_stamp(loaded)
 
 
 def _identity(seen):
