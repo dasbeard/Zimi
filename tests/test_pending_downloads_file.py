@@ -1784,6 +1784,58 @@ def test_a_download_cancelled_beside_a_file_that_cannot_be_set_aside_does_not_co
     assert (data / "downloads.json").read_bytes() == listed
 
 
+def test_a_download_cancelled_beside_a_file_that_cannot_be_set_aside_does_not_come_back_after_a_remount(
+    tmp_path, monkeypatch
+):
+    # downloads.json is the same file, byte for byte, at the next start, but
+    # on another device or inode (the disk was mounted again, or the file
+    # restored from a backup): the list saved beside it is still the newer.
+    import shutil
+
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _c_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    (c_id,) = [q["id"] for q in lib._download_queue if q["filename"] == "c_2026-01.zim"]
+    assert lib._cancel_download(c_id)[0] == "removed"
+    before = os.stat(data / "downloads.json")
+    shutil.copy2(data / "downloads.json", data / "elsewhere")
+    os.rename(data / "elsewhere", data / "downloads.json")  # os.replace refuses downloads.json here
+    assert os.stat(data / "downloads.json").st_ino != before.st_ino
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
+
+
+def test_a_download_cancelled_beside_a_file_zimi_could_not_read_does_not_come_back_once_it_can(tmp_path, monkeypatch):
+    # A start could not read downloads.json, nor set it aside, and went by
+    # the list beside it (b and c), saved there again once c was cancelled.
+    # The next start can read downloads.json, unchanged: the list beside it
+    # is the newer, so c does not come back.
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _c_record()]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    (data / "downloads.json.new").write_bytes(listed)
+    _refuse_setting_aside(monkeypatch)
+    _refuse_opening(monkeypatch, _os_error(errno.EACCES))
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    (c_id,) = [q["id"] for q in lib._download_queue if q["filename"] == "c_2026-01.zim"]
+    assert lib._cancel_download(c_id)[0] == "removed"
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    monkeypatch.delattr(lib, "open")  # readable again
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
+    assert _saved_filenames(data) == ["b_2026-01.zim"]
+
+
 def test_a_list_beside_older_than_downloads_json_gives_way_to_its_record_and_is_deleted(tmp_path, monkeypatch):
     # Left from an earlier run, it was saved before downloads.json: for a
     # download both list, downloads.json's record is the newer.
