@@ -1372,6 +1372,8 @@ _pending_file = None
 # Whether this run has saved what downloads.json.new adds (_settle_beside):
 # a later startup read leaves it alone.
 _beside_taken = False
+# Whether this run has said it could not save what downloads.json.new adds.
+_beside_unsaved_said = False
 
 # The copies set aside, by name: (the filenames their records name, or None
 # when Zimi could not parse the copy; when it was set aside). Read from disk
@@ -1394,9 +1396,9 @@ def _pending_downloads_path():
 def _forget_pending_file():
     """Forget what this run knows about downloads.json and its copies (as a
     restart does)."""
-    global _pending_file, _copies, _beside_taken
+    global _pending_file, _copies, _beside_taken, _beside_unsaved_said
     _pending_file = None
-    _beside_taken = False
+    _beside_taken = _beside_unsaved_said = False
     with _copies_lock:
         _copies = None
 
@@ -1690,8 +1692,8 @@ def _read_pending_downloads(at_startup=False):
             if clean:
                 # Read at startup, with a list saved beside it.
                 _pending_file = _PENDING
-                records, beside = _take_in_beside(loaded.records)
-                _settle_beside(beside, records, _write_pending_downloads(also=records))
+                records, beside, added = _take_in_beside(loaded.records)
+                _settle_beside(beside, added, records, _write_pending_downloads(also=records))
                 return records
             return _set_aside(path, loaded, at_startup)
 
@@ -1775,16 +1777,16 @@ def _set_aside(path, loaded, at_startup):
     data = _srv.ZIMI_DATA_DIR
     kind = loaded.kind
     records = list(loaded.records)
-    taken = None
+    beside_file = added = None
     if at_startup and kind == _READ:
-        records, taken = _take_in_beside(records)
+        records, beside_file, added = _take_in_beside(records)
     copy = None
     if kind != _MISSING:
-        copy, _err = _move_to_copy(path, loaded.filenames)
+        copy = _move_to_copy(path, loaded.filenames)[0]
     moved = kind == _MISSING or copy is not None
-    if taken is not None and not moved:
+    if beside_file is not None and not moved:
         # The list is saved to downloads.json.new itself.
-        _keep_beside_before_saving_over_it(taken, records)
+        _keep_beside_before_saving_over_it(beside_file, added, records)
     beside = None
     if at_startup and kind != _READ:
         on_beside = _load_pending(os.path.join(data, _BESIDE))
@@ -1794,8 +1796,8 @@ def _set_aside(path, loaded, at_startup):
     if kind == _MISSING and beside is None:
         return []
     written = _write_pending_downloads(also=records)
-    if taken is not None and moved:
-        _settle_beside(taken, records, written)
+    if beside_file is not None and moved:
+        _settle_beside(beside_file, added, records, written)
     # Its list now in downloads.json, the one beside it goes. (After startup
     # none is left beside a file Zimi saves to.)
     if moved and beside is not None and written:
@@ -1819,7 +1821,10 @@ def _set_aside(path, loaded, at_startup):
 
 def _drop_beside():
     """Delete downloads.json.new, at startup, once its list has taken
-    downloads.json's place: a later start must never go by it."""
+    downloads.json's place: a later start must never go by it, and a later
+    startup read this run leaves it alone."""
+    global _beside_taken
+    _beside_taken = True
     try:
         os.remove(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     except OSError as e:
@@ -1834,18 +1839,19 @@ def _take_in_beside(records):
     downloads.json, so it may list downloads that file does not. Those are
     added to `records` (for a download both list, downloads.json's record
     goes). Returns (the records the start goes by, what is beside it: a
-    _Loaded, or None when nothing is). Once they are saved, _settle_beside
-    deals with the list beside it. Callers hold _download_lock."""
+    _Loaded, or None when nothing is, how many downloads it adds). Once they
+    are saved, _settle_beside deals with the list beside it. Callers hold
+    _download_lock."""
     beside = _load_pending(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE))
     if beside.kind == _MISSING:
-        return records, None
+        return records, None, 0
     listed = {it.get("filename") for it in records}
     added = []
     for it in beside.records:
         if it.get("filename") not in listed:  # once, though it lists a download twice
             listed.add(it.get("filename"))
             added.append(it)
-    return records + added, beside
+    return records + added, beside, len(added)
 
 
 def _all_saved(beside, records):
@@ -1855,34 +1861,36 @@ def _all_saved(beside, records):
     return beside.kind == _READ and not beside.bad and all(it in records for it in beside.records)
 
 
-def _said_of_beside(beside, records):
-    """What the log says downloads.json.new (`beside`) adds to `records`."""
+def _said_of_beside(beside, added):
+    """What the log says downloads.json.new (`beside`) adds to
+    downloads.json (`added` downloads)."""
     if beside.kind != _READ:
         return "downloads.json.new could not be read (%s): it adds nothing to downloads.json" % beside.why
-    added = sum(1 for it in records if any(it is b for b in beside.records))
     said = "downloads.json.new adds %d pending download(s) to downloads.json" % added
     if beside.bad:
         said += " and lists %d pending download(s) in a shape Zimi never saves, which do not resume" % beside.bad
     return said
 
 
-def _settle_beside(beside, records, written):
-    """Once the records the start goes by (`records`, with what the list
-    beside downloads.json adds) are saved to downloads.json (`written`:
-    whether they were), the list beside it (`beside`, from _take_in_beside;
-    None when there is none) goes: set aside as a copy, so the partials it
-    names stay while the copy is kept, or deleted when downloads.json lists
-    everything it does. One that cannot be moved is emptied, so a download
-    cancelled or finished this run does not come back from it. Until the
-    records are saved it stays as it is, for the next start. Says so once.
-    Callers hold _download_lock."""
+def _settle_beside(beside, added, records, written):
+    """Once the records the start goes by (`records`, with the `added`
+    downloads the list beside downloads.json adds) are saved to
+    downloads.json (`written`: whether they were), the list beside it
+    (`beside`, from _take_in_beside; None when there is none) goes: set
+    aside as a copy, so the partials it names stay while the copy is kept,
+    or deleted when downloads.json lists everything it does. One that cannot
+    be moved is emptied, so a download cancelled or finished this run does
+    not come back from it. Until the records are saved it stays as it is,
+    for the next start. Says so once a run. Callers hold _download_lock."""
+    global _beside_taken, _beside_unsaved_said
     if beside is None:
         return
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
-    global _beside_taken
-    said = _said_of_beside(beside, records)
+    said = _said_of_beside(beside, added)
     if not written:
-        log.warning("%s, which could not be saved: it stays for the next start", said)
+        if not _beside_unsaved_said:
+            _beside_unsaved_said = True
+            log.warning("%s, which could not be saved: it stays for the next start", said)
         return
     _beside_taken = True
     err = None
@@ -1905,44 +1913,42 @@ def _settle_beside(beside, records, written):
     log.warning(said)
 
 
-def _keep_beside_before_saving_over_it(beside, records):
+def _keep_beside_before_saving_over_it(beside, added, records):
     """With downloads.json left in place, the records the start goes by
-    (`records`) are saved to downloads.json.new itself: unless they hold all
-    it lists, it is copied aside first (moved, when it cannot be read), so
-    the partials it names stay while the copy is kept. Says so once.
-    Callers hold _download_lock."""
-    data = _srv.ZIMI_DATA_DIR
-    path = os.path.join(data, _BESIDE)
-    said = _said_of_beside(beside, records)
+    (`records`, with the `added` downloads the list beside it adds) are
+    saved to downloads.json.new itself: unless they hold all it lists, it is
+    copied aside first (moved, when it cannot be read), so the partials it
+    names stay while the copy is kept. Says so once. Callers hold
+    _download_lock."""
+    path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
+    said = _said_of_beside(beside, added)
     if _all_saved(beside, records):
         log.warning("%s, and is saved again with it", said)
         return
-    copy = _new_copy_name(data)
-    try:
-        shutil.copyfile(path, os.path.join(data, copy))
-    except OSError:
+    copy, err = _move_to_copy(path, beside.filenames, keep_original=True)
+    if not copy:
         copy, err = _move_to_copy(path, beside.filenames)
-    else:
-        _copy_set_aside(copy, beside.filenames)
-        _prune_copies(data)
-        err = None
     if copy:
         log.warning("%s, and is kept as %s", said, copy)
     else:
         log.warning("%s, and could not be kept as a copy (%s)", said, err)
 
 
-def _move_to_copy(path, filenames):
+def _move_to_copy(path, filenames, keep_original=False):
     """Move the pending downloads file at `path` (`filenames`: what its
-    records name, None when it could not be parsed) aside as a copy, and
-    delete the oldest copies beyond the last COPIES_KEPT. Returns (the
-    copy's name, None), or (None, the error's name) when it cannot be moved.
+    records name, None when it could not be parsed) aside as a copy (with
+    `keep_original`, copy it, leaving it where it is), and delete the oldest
+    copies beyond the last COPIES_KEPT. Returns (the copy's name, None), or
+    (None, the error's name) when it cannot be set aside.
     """
     data = _srv.ZIMI_DATA_DIR
     _load_copies()  # those named in the future renamed first, so this one is the newest
     copy = _new_copy_name(data)
     try:
-        os.replace(path, os.path.join(data, copy))
+        if keep_original:
+            shutil.copyfile(path, os.path.join(data, copy))
+        else:
+            os.replace(path, os.path.join(data, copy))
     except OSError as e:
         return None, type(e).__name__
     _copy_set_aside(copy, filenames)
@@ -4616,7 +4622,7 @@ def _whole_file_matches(dl, tmp_dest):
         return False  # every piece passed: nothing to fetch again
     dropped = dl.get("_mirror_dropped", ())
     for url in [u for u in dl.get("mirrors", ()) if u not in dropped] + [dl["url"]]:
-        ok, _err = _download_from_url(dl, url, tmp_dest)
+        ok = _download_from_url(dl, url, tmp_dest)[0]
         if dl.get("cancelled"):
             return None
         if ok:
@@ -5606,7 +5612,7 @@ def _download_thread(dl):
                 pass
         dl["done"] = True
         if isinstance(e, _MendingOutage):
-            log.warning("Download failed for now: %s (%s); its partial is kept for Retry", dl["filename"], e)
+            log.warning("Download failed for now: %s (%s); its partial is kept for Retry", loggable(dl["filename"]), e)
         else:
             log.error("Download thread exception for %s: %s", dl["filename"], e, exc_info=True)
         dl["error"] = "Download failed"
@@ -6180,6 +6186,12 @@ def _mirror_rows(dl):
     ]
 
 
+def _percent(downloaded, total):
+    """How much of a download's `total` bytes are here, in percent (to one
+    decimal place, at most 100); 0 when its size is not known."""
+    return min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0
+
+
 def _get_downloads():
     """Get status of all active/queued/completed downloads.
 
@@ -6204,7 +6216,6 @@ def _get_downloads():
             # the size it was asked for with (a peer's advertised size).
             total = dl.get("total_bytes") or dl.get("size_bytes") or 0
             downloaded = dl.get("downloaded_bytes", 0)
-            pct = min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0
             # The download mirror in use, as the rows say; else the direct URL.
             shown = _shown_mirror(dl) or dl["url"]
             mirror_host = urlparse(shown).hostname or ""
@@ -6222,7 +6233,7 @@ def _get_downloads():
                     "size_bytes": size,
                     "total_bytes": total,
                     "downloaded_bytes": downloaded,
-                    "percent": pct,
+                    "percent": _percent(downloaded, total),
                     "done": done,
                     "error": error,
                     "elapsed": round(time.time() - dl["started"], 1),
@@ -6256,7 +6267,7 @@ def _get_downloads():
                     "size_bytes": 0,
                     "total_bytes": total,
                     "downloaded_bytes": downloaded,
-                    "percent": min(100.0, round(downloaded / total * 100, 1)) if total > 0 else 0,
+                    "percent": _percent(downloaded, total),
                     "done": False,
                     "error": None,
                     "elapsed": round(time.time() - dl["started"], 1),
