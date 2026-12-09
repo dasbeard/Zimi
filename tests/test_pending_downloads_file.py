@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -1171,8 +1172,9 @@ def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_li
     # The run before could not read downloads.json, nor set it aside, and saved
     # to downloads.json.new. Now downloads.json can be read (a bad record in it
     # is dropped on its own): the downloads only the list beside it has resume
-    # too, the file's own record of a download wins, and the list beside it,
-    # whose downloads downloads.json now lists, is deleted (said in the log).
+    # too, its record of a download both list wins (it was saved after the
+    # file), and the list beside it, whose downloads downloads.json now
+    # lists, is deleted (said in the log).
     import logging
 
     import zimi.library as lib
@@ -1184,7 +1186,7 @@ def test_a_list_saved_beside_a_file_readable_again_adds_the_downloads_only_it_li
         assert lib.resume_pending_downloads() == 0
     with open(data / "downloads.json", encoding="utf-8") as f:
         saved = json.load(f)["pending"]
-    assert [(it["filename"], it["size_bytes"]) for it in saved] == [("b_2026-01.zim", 1000), ("c_2026-01.zim", 1000)]
+    assert [(it["filename"], it["size_bytes"]) for it in saved] == [("b_2026-01.zim", 2000), ("c_2026-01.zim", 1000)]
     assert not (data / "downloads.json.new").exists()
     assert beside not in [(data / c).read_bytes() for c in _copies(data)], "a copy keeps nothing more"
     assert len([r for r in caplog.records if "downloads.json.new" in r.getMessage()]) == 1, caplog.text
@@ -1570,10 +1572,12 @@ def _resumed_beside_a_file_that_cannot_be_set_aside(mirrors, monkeypatch, **save
     """downloads.json lists the download of `mirrors` (`saved` adds to its
     record) and a bad record, and cannot be moved: the restart's resume,
     with the download held before it reads its .meta4. Returns the
-    download."""
+    download. Its downloads are this test's own (_restart), so none is left
+    for the next test."""
     import zimi.library as lib
     import zimi.server as srv
 
+    _restart(monkeypatch)
     record = _record(url=mirrors.meta4_url, filename=mirrors.filename, size_bytes=len(mirrors.body), **saved)
     with open(os.path.join(srv.ZIMI_DATA_DIR, "downloads.json"), "w", encoding="utf-8") as f:
         json.dump({"pending": [record, _record(size_bytes="big")]}, f)
@@ -1700,3 +1704,73 @@ def test_a_list_beside_zimi_cannot_read_nor_set_aside_stays_and_keeps_every_part
     now[0] += 30 * 86400
     protected, orphaned = lib.classify_partials()
     assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+
+
+# ── downloads.json cannot be set aside: the list saved beside it is the newer ──
+
+
+def test_a_download_finished_beside_a_file_that_cannot_be_set_aside_does_not_come_back(download_mirrors, monkeypatch):
+    import zimi.library as lib
+    import zimi.server as srv
+
+    mirrors = download_mirrors(countries=("us",))
+    dl = _resumed_beside_a_file_that_cannot_be_set_aside(mirrors, monkeypatch)
+    assert wait_for(lambda: download_status(dl["id"])["done"], timeout=30), "never finished"
+    assert download_status(dl["id"])["error"] is None
+    data = srv.ZIMI_DATA_DIR
+    assert wait_for(lambda: _saved_filenames(Path(data), "downloads.json.new") == []), "the finished download is saved"
+    _restart(monkeypatch)
+    assert lib.resume_pending_downloads() == 0, "the finished download came back"
+    assert _saved_filenames(Path(data), "downloads.json.new") == []
+
+
+def test_a_download_paused_beside_a_file_that_cannot_be_set_aside_stays_paused_after_a_restart(
+    download_mirrors, monkeypatch
+):
+    import zimi.library as lib
+
+    mirrors = download_mirrors(countries=("us",))
+    gate = mirrors.origin.meta4_gate = threading.Event()
+    held = [_resumed_beside_a_file_that_cannot_be_set_aside(mirrors, monkeypatch)]
+    try:
+        manage_post("/manage/pause", id=held[0]["id"])
+        _restart(monkeypatch)
+        assert lib.resume_pending_downloads() == 1
+        held.append(_the_download(mirrors))
+        assert download_status(held[-1]["id"])["paused"] is True, "it came back running, as downloads.json had it"
+    finally:
+        _let_go(gate, held)
+
+
+def test_a_download_cancelled_beside_a_file_that_cannot_be_set_aside_does_not_come_back(tmp_path, monkeypatch):
+    import zimi.library as lib
+
+    listed = json.dumps({"pending": [_other_record(), _c_record(), _record(size_bytes="big")]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed)
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    (c_id,) = [q["id"] for q in lib._download_queue if q["filename"] == "c_2026-01.zim"]
+    assert lib._cancel_download(c_id)[0] == "removed"
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert [q["filename"] for q in lib._download_queue] == ["b_2026-01.zim"], "the cancelled download came back"
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    assert (data / "downloads.json").read_bytes() == listed
+
+
+def test_a_list_beside_older_than_downloads_json_gives_way_to_its_record_and_is_deleted(tmp_path, monkeypatch):
+    # Left from an earlier run, it was saved before downloads.json: for a
+    # download both list, downloads.json's record is the newer.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, json.dumps({"pending": [_other_record()]}).encode())
+    (data / "downloads.json.new").write_text(json.dumps({"pending": [_other_record(size_bytes=2000)]}), encoding="utf-8")
+    then = time.time() - 3600
+    os.utime(data / "downloads.json.new", (then, then))
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    assert lib.resume_pending_downloads() == 0
+    with open(data / "downloads.json", encoding="utf-8") as f:
+        assert [(it["filename"], it["size_bytes"]) for it in json.load(f)["pending"]] == [("b_2026-01.zim", 1000)]
+    assert sorted(os.listdir(data)) == ["downloads.json"]
