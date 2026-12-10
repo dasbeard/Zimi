@@ -1801,6 +1801,25 @@ def test_a_list_beside_zimi_cannot_read_nor_set_aside_stays_and_keeps_every_part
     assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
 
 
+@pytest.mark.parametrize("found", ["clean, and it cannot be saved", "missing"])
+def test_a_list_beside_zimi_cannot_read_left_in_place_keeps_every_partial_whatever_downloads_json_is(
+    tmp_path, monkeypatch, found
+):
+    # downloads.json.new is not JSON. Whatever downloads.json is like, while
+    # that list stays as it is Zimi cannot tell which partials it names, so
+    # the startup sweep keeps them all.
+    import zimi.library as lib
+
+    listed = None if found == "missing" else json.dumps({"pending": [_other_record()]}).encode()
+    data = _in_process(tmp_path, monkeypatch, listed, ["c_2026-01.zim.tmp"])
+    (data / "downloads.json.new").write_bytes(b"{not json")
+    if found != "missing":
+        _disk_full_for_the_pending_downloads(monkeypatch)
+    protected, orphaned = lib.classify_partials()  # the startup sweep
+    assert (data / "downloads.json.new").read_bytes() == b"{not json"
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+
+
 # ── downloads.json cannot be set aside: the list saved beside it is the newer ──
 
 

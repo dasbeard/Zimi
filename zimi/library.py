@@ -1393,8 +1393,9 @@ class _BesideThisRun:
         # (_BESIDE): its stamp (_over_stamp), saved with each save of
         # downloads.json.new, so a later start knows that list is the newer.
         self.over = None
-        # Whether one Zimi could neither read nor set aside is left in
-        # place this run: it keeps every partial while it is.
+        # Whether one Zimi could not read is left in place this run (it
+        # could not be set aside, or is not dealt with until a list is
+        # saved): it keeps every partial while it is.
         self.left_unread = False
 
 
@@ -1838,6 +1839,10 @@ def _set_aside(path, loaded, at_startup):
                 # stands in for it only where it already did (saved over it
                 # as it may still be).
                 _beside_run.over = on_beside.over
+        elif on_beside.kind != _MISSING:
+            # One Zimi cannot read stays as it is: as it cannot tell which
+            # partials it names, it keeps them all while it does.
+            _beside_run.left_unread = True
     _pending_file = _PENDING if moved else _BESIDE
     if kind == _MISSING and beside is None:
         return []
@@ -1975,6 +1980,10 @@ def _settle_beside(taken, records, written):
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
     said = _said_of_beside(taken)
     if not written:
+        if beside.kind != _READ:
+            # As Zimi cannot tell which partials it names, it keeps them
+            # all while it stays.
+            _beside_run.left_unread = True
         if not _beside_run.unsaved_said:
             _beside_run.unsaved_said = True
             log.warning("%s, which could not be saved: it stays for the next start", said)
