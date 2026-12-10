@@ -1863,6 +1863,45 @@ def test_a_list_beside_zimi_cannot_read_is_set_aside_at_the_first_start_and_keep
             assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
 
 
+@pytest.mark.parametrize(
+    "found",
+    [
+        "missing, and the list beside cannot be set aside",
+        "corrupt and movable, and the list beside cannot be set aside",
+        "missing, and the list beside can be set aside",
+    ],
+)
+def test_a_list_beside_zimi_cannot_read_is_said_once_at_a_start_whatever_downloads_json_is(
+    tmp_path, monkeypatch, caplog, found
+):
+    # A start reads downloads.json twice at startup: the startup sweep, then
+    # the resume. downloads.json.new is not JSON: it is set aside, or tried,
+    # once, and said once, and every partial is kept.
+    import logging
+
+    import zimi.library as lib
+
+    missing = found.startswith("missing")
+    refused = "cannot be set aside" in found
+    data = _in_process(tmp_path, monkeypatch, None if missing else b"{not json", ["c_2026-01.zim.tmp"])
+    (data / "downloads.json.new").write_bytes(b"{not json either")
+    if refused:
+        _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    monkeypatch.setenv("ZIMI_OFFLINE", "1")
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        protected, orphaned = lib.classify_partials()  # the startup sweep
+        assert lib.resume_pending_downloads() == 0
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be read" in said[0], said
+    if refused:
+        assert (data / "downloads.json.new").read_bytes() == b"{not json either"
+        protected, orphaned = lib.classify_partials()
+        assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+    else:
+        assert not (data / "downloads.json.new").exists()
+
+
 # ── downloads.json cannot be set aside: the list saved beside it is the newer ──
 
 

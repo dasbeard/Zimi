@@ -1397,6 +1397,9 @@ class _BesideThisRun:
         # could not be set aside, or is not dealt with until a list is
         # saved): it keeps every partial while it is.
         self.left_unread = False
+        # Whether this run tried to set aside one Zimi cannot read, and could
+        # not: a later startup read neither tries again nor says it again.
+        self.unread_not_set_aside = False
 
 
 _beside_run = _BesideThisRun()
@@ -1888,12 +1891,15 @@ def _set_unread_beside_aside(on_beside):
     Zimi cannot read either, aside as a copy, so, as any copy Zimi could not
     parse, it keeps every partial for UNPARSED_COPY_KEEPS_PARTIALS_SECONDS.
     One that cannot be set aside stays as it is (_unread_beside_stays). Says
-    so once. Callers hold _download_lock."""
+    so once a run. Callers hold _download_lock."""
+    if _beside_run.unread_not_set_aside:
+        return
     said = "downloads.json.new could not be read (%s)" % on_beside.why
     copy, err = _move_aside_as_copy(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE), None)
     if copy:
         said += ", and is kept as %s" % copy
     else:
+        _beside_run.unread_not_set_aside = True
         _unread_beside_stays()
         said += "; it could not be set aside (%s), so it stays as it is" % err
     log.warning(said)
@@ -2007,6 +2013,8 @@ def _settle_beside(from_beside, records, written):
     if from_beside is None:
         return
     beside = from_beside.beside
+    if beside.kind != _READ and _beside_run.unread_not_set_aside:
+        return  # tried and said already this run: it stays as it is
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
     said = _said_of_beside(from_beside)
     if not written:
