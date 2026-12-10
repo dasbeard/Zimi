@@ -110,6 +110,18 @@ def test_the_row_and_the_activity_log_say_when_zimi_moved_a_download(served):
             box = chip.bounding_box()
             assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE["width"], box
             _no_sideways_scroll(pg)
+            # A long host name shortens rather than widen the row (as a
+            # status fixture: the fake download mirrors are all 127.0.0.1).
+            long_host = "ftpmirror.a-very-long-download-mirror-name.example.org:8443"
+            lib._active_downloads[dl_id]["last_move"] = {**download_status(dl_id)["last_move"], "from_host": long_host}
+            pg.wait_for_function(
+                "h => ((document.querySelector('#manage-downloads .dl-source-moved') || {}).title || '').includes(h)",
+                arg=long_host,
+                timeout=10000,
+            )
+            box = chip.bounding_box()
+            assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE["width"], box
+            _no_sideways_scroll(pg)
 
             # The person moves it back by hand: the notice goes.
             manage_post("/manage/change-mirror", id=dl_id, mirror=us.url)
