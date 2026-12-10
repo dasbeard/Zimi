@@ -5193,20 +5193,17 @@ def _expected_speed(dl, url):
 def _too_slow(dl, url, watch):
     """The speed `watch` measured when the slow-mirror rule applies to
     `url` now, else None."""
+    from zimi import p2p as _p2p
+
     measured = watch.speed()
     if measured is None:
         return None
-    if not dl.get("mirror_locked"):  # a locked one is left only on an error
-        from zimi import p2p as _p2p
-
-        expected = _expected_speed(dl, url)
-        if (
-            expected is not None
-            and measured < SLOW_FRACTION * expected
-            and _p2p.get_move_off_slow_mirrors()  # (read once a window, when slow)
-        ):
-            return measured
-    watch.restart()  # nothing to go by: a fresh window
+    expected = None if dl.get("mirror_locked") else _expected_speed(dl, url)  # (locked: left only on an error)
+    if expected is not None and measured >= SLOW_FRACTION * expected:
+        return None  # fast enough: the window slides on
+    if expected is not None and _p2p.get_move_off_slow_mirrors():  # (read once a window, when slow)
+        return measured
+    watch.restart()  # the rule does not apply now: a fresh window
     return None
 
 
@@ -5881,7 +5878,7 @@ def _download_thread(dl):
                 return
             if why and left != mirror_url:
                 _note_move(dl, left, mirror_url, why)
-            left, why = mirror_url, None
+            left = mirror_url
             tries += 1
             # The retry round below comes only after a first round of a .meta4 download.
             others_left = bool(queue) or (not tried_again and bool(dl.get("_metalink")))

@@ -250,11 +250,9 @@ def fresh_estimates(urls, probed=None):
 def known_speed(url, probed=None):
     """What `url`'s download mirror was last measured at, in bytes per
     second, fresh or not: this download's own probe result while fresh
-    (`probed`, as in fresh_estimates), else its speed estimate however old,
-    else an older probe result; None when it was never measured. From
-    memory only."""
-    fresh = fresh_estimates([url], probed).get(url)
-    estimate = fresh or _estimates.get(_key(url)) or (probed or {}).get(url)
+    (`probed`, as in fresh_estimates), else its speed estimate however old;
+    None when it was never measured. From memory only."""
+    estimate = fresh_estimates([url], probed).get(url) or _estimates.get(_key(url))
     return estimate.bps if estimate else None
 
 

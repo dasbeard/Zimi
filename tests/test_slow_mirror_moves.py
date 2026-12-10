@@ -221,7 +221,8 @@ def test_paused_time_does_not_count_toward_the_window(download_mirrors):
     _stays_unmoved(2.5, dl_id)
     # The rule is still watching: a real slump after the pause is left.
     us.chunk_delay = 1.0  # 16 KB/s
-    move = _moved(dl_id)
+    # Within a window or so: it goes by the last window, not the whole connection.
+    move = _moved(dl_id, timeout=8)
     assert (move["from_host"], move["reason"]) == (us.host, "slow"), move
     _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
@@ -318,6 +319,21 @@ def test_with_the_setting_off_no_slow_move_happens_but_errors_and_bad_pieces_sti
     assert len(_moves()) == 1, _moves()
 
 
+def test_a_move_to_the_direct_url_is_not_a_mirror_move(download_mirrors):
+    # Kiwix's direct URL, the last resort, is not one of the download mirrors.
+    mirrors = download_mirrors(countries=("us",), body=fake_zim(16))
+    (us,) = mirrors.mirrors
+    us.drop_after = 3 * PIECE
+    mirrors.origin.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: mirrors.origin.requests, timeout=15), "never went on to the direct URL"
+    _stays_unmoved(1, dl_id)
+    us.drop_after = None
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert _moves() == []
+
+
 # ── what it moves to ──
 
 
@@ -354,9 +370,8 @@ def test_with_no_download_mirror_meaningfully_faster_it_stays_and_does_not_probe
     now = time.time()
     # us serves 80 KB/s; nl is expected at 100 KB/s, under 1.5 times that.
     _estimates(**{us.host: (10 * MB, now), nl.host: (100 * 1024, now)})
-    fr.fail_first = 1
+    fr.fail_first = 2  # refuses the probe at the start and the slow rule's: never measured
     us.chunk_delay = CRAWL
-    fr.chunk_delay = 0.5  # its probe measures about 40 KB/s
     dl_id = _start(mirrors)
     assert wait_for(lambda: _probes(fr) == 2, timeout=15), fr.requests  # the slow rule probed it
     _stays_unmoved(4, dl_id)  # windows go by; none probes again
