@@ -1572,6 +1572,26 @@ def test_a_copy_cut_short_by_a_crash_is_deleted_at_the_next_start(tmp_path, monk
     assert sorted(os.listdir(data)) == ["downloads.json", "downloads.json.corrupt-notes.part"]
 
 
+def test_a_directory_named_as_a_copy_cut_short_stays_and_the_sweep_goes_on(tmp_path, monkeypatch):
+    # What is in a directory is not Zimi's to delete: it stays, the copy cut
+    # short beside it goes, and the startup sweep still finds the orphan.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}', ["orphan_2026-01.zim.tmp"])
+    folder = data / (_copy_name(time.time() - 2 * 86400) + ".part")
+    folder.mkdir()
+    (folder / "notes.txt").write_bytes(b"someone's")
+    part = _copy_name(time.time() - 86400) + ".part"
+    (data / part).write_bytes(b'{"pending": [')
+    try:
+        protected, orphaned = lib.classify_partials()
+    except OSError as e:
+        pytest.fail("the sweep stopped at the directory: %r" % e)
+    assert sorted(os.listdir(data)) == sorted(["downloads.json", folder.name])
+    assert (folder / "notes.txt").read_bytes() == b"someone's"
+    assert protected == [] and [o["filename"] for o in orphaned] == ["orphan_2026-01.zim.tmp"]
+
+
 def _in_an_older_shape(record):
     """`record` as an older Zimi saved it: no piece checks, download mirror
     or probe results."""
