@@ -1806,7 +1806,9 @@ def _set_aside(path, loaded, at_startup):
     when downloads.json lists nothing Zimi can read (it is missing, cannot be
     parsed or cannot be read), a readable downloads.json.new (saved by a run
     that could not set the file aside) is what the start goes by: it then
-    takes downloads.json's place when it can. A downloads.json Zimi can read
+    takes downloads.json's place when it can. One Zimi cannot read is set
+    aside as a copy (_set_unread_beside_aside), or, when downloads.json
+    cannot be moved, saved over. A downloads.json Zimi can read
     is what the start goes by, with what only the list beside it names added
     (_take_in_beside)."""
     global _pending_file
@@ -1839,8 +1841,13 @@ def _set_aside(path, loaded, at_startup):
                 # stands in for it only where it already did (saved over it
                 # as it may still be).
                 _beside_run.over = on_beside.over
+        elif on_beside.kind != _MISSING and moved:
+            # One Zimi cannot read is set aside as a copy now.
+            _set_unread_beside_aside(on_beside)
         elif on_beside.kind != _MISSING:
-            # One Zimi cannot read stays as it is.
+            # One Zimi cannot read, with downloads.json left in place: this
+            # run's saves go to downloads.json.new, over it (what it lists
+            # is lost then). Until a save goes over it, it stays as it is.
             _unread_beside_stays()
     _pending_file = _PENDING if moved else _BESIDE
     if kind == _MISSING and beside is None:
@@ -1873,6 +1880,23 @@ def _set_aside(path, loaded, at_startup):
         said += "; Zimi resumes from downloads.json.new"
     log.warning(said)
     return records
+
+
+def _set_unread_beside_aside(on_beside):
+    """At startup, with downloads.json missing or set aside: move
+    downloads.json.new (`on_beside`, what _load_pending found in it), which
+    Zimi cannot read either, aside as a copy, so, as any copy Zimi could not
+    parse, it keeps every partial for UNPARSED_COPY_KEEPS_PARTIALS_SECONDS.
+    One that cannot be set aside stays as it is (_unread_beside_stays). Says
+    so once. Callers hold _download_lock."""
+    said = "downloads.json.new could not be read (%s)" % on_beside.why
+    copy, err = _move_aside_as_copy(os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE), None)
+    if copy:
+        said += ", and is kept as %s" % copy
+    else:
+        _unread_beside_stays()
+        said += "; it could not be set aside (%s), so it stays as it is" % err
+    log.warning(said)
 
 
 def _unread_beside_stays():

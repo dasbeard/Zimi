@@ -1801,23 +1801,66 @@ def test_a_list_beside_zimi_cannot_read_nor_set_aside_stays_and_keeps_every_part
     assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
 
 
-@pytest.mark.parametrize("found", ["clean, and it cannot be saved", "missing"])
+@pytest.mark.parametrize("found", ["clean, and it cannot be saved", "missing, and it cannot be set aside"])
 def test_a_list_beside_zimi_cannot_read_left_in_place_keeps_every_partial_whatever_downloads_json_is(
-    tmp_path, monkeypatch, found
+    tmp_path, monkeypatch, caplog, found
 ):
     # downloads.json.new is not JSON. Whatever downloads.json is like, while
     # that list stays as it is Zimi cannot tell which partials it names, so
-    # the startup sweep keeps them all.
+    # the startup sweep keeps them all, and the log says it stays, once.
+    import logging
+
     import zimi.library as lib
 
-    listed = None if found == "missing" else json.dumps({"pending": [_other_record()]}).encode()
+    missing = found.startswith("missing")
+    listed = None if missing else json.dumps({"pending": [_other_record()]}).encode()
     data = _in_process(tmp_path, monkeypatch, listed, ["c_2026-01.zim.tmp"])
     (data / "downloads.json.new").write_bytes(b"{not json")
-    if found != "missing":
+    if missing:
+        _refuse_setting_aside(monkeypatch, "downloads.json.new")
+    else:
         _disk_full_for_the_pending_downloads(monkeypatch)
-    protected, orphaned = lib.classify_partials()  # the startup sweep
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        protected, orphaned = lib.classify_partials()  # the startup sweep
+        lib.classify_partials()
     assert (data / "downloads.json.new").read_bytes() == b"{not json"
     assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be read" in said[0] and "stays" in said[0], said
+
+
+@pytest.mark.parametrize("found", ["missing", "corrupt, and it can be set aside"])
+def test_a_list_beside_zimi_cannot_read_is_set_aside_at_the_first_start_and_keeps_every_partial_for_7_days(
+    tmp_path, monkeypatch, caplog, found
+):
+    # downloads.json lists nothing Zimi can read, and downloads.json.new is
+    # not JSON: the first start sets it aside as a copy and says so. Like any
+    # copy Zimi could not parse, it keeps every partial for 7 days from then,
+    # across restarts, and no longer.
+    import logging
+
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, None if found == "missing" else b"{not json", ["c_2026-01.zim.tmp"])
+    (data / "downloads.json.new").write_bytes(b"{not json either")
+    now = _fake_clock(monkeypatch)
+    start = now[0]
+    with caplog.at_level(logging.WARNING, logger="zimi"):
+        protected, orphaned = lib.classify_partials()  # the startup sweep
+    assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
+    assert not (data / "downloads.json.new").exists(), "it was left in place"
+    kept = [c for c in _copies(data) if (data / c).read_bytes() == b"{not json either"]
+    assert len(kept) == 1, sorted(os.listdir(data))
+    said = _said_of_the_list_beside(caplog)
+    assert len(said) == 1 and "could not be read" in said[0] and kept[0] in said[0], said
+    for at, swept in ((start + 7 * 86400 - 60, False), (start + 7 * 86400 + 60, True)):
+        _restart(monkeypatch)
+        now[0] = at
+        protected, orphaned = lib.classify_partials()  # the startup sweep
+        if swept:
+            assert protected == [] and [o["filename"] for o in orphaned] == ["c_2026-01.zim.tmp"]
+        else:
+            assert [p["filename"] for p in protected] == ["c_2026-01.zim.tmp"] and orphaned == []
 
 
 # ── downloads.json cannot be set aside: the list saved beside it is the newer ──
