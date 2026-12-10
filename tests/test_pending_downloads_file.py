@@ -1992,6 +1992,27 @@ def test_a_download_added_by_hand_to_downloads_json_saved_over_resumes(tmp_path,
     assert sorted(q["filename"] for q in lib._download_queue) == ["b_2026-01.zim", "d_2026-01.zim"], "d was lost"
 
 
+def test_a_download_added_by_hand_to_downloads_json_during_a_run_is_not_lost_at_the_next_start(tmp_path, monkeypatch):
+    # downloads.json cannot be set aside. During a run someone adds a to it by
+    # hand, with a bad record: a later read saves a to downloads.json.new, but
+    # a never enters the queue, so a later save has only b. That list was not
+    # saved over downloads.json at a start: the next start still adds a.
+    import zimi.library as lib
+
+    data = _in_process(tmp_path, monkeypatch, b'{"pending": []}')
+    _refuse_setting_aside(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    (data / "downloads.json").write_text(json.dumps({"pending": [_record(), _c_record(url=[1])]}), encoding="utf-8")
+    lib.classify_partials()
+    _start_b()
+    assert _saved_filenames(data, "downloads.json.new") == ["b_2026-01.zim"]
+    _restart(monkeypatch)
+    _held_for_the_download_window(monkeypatch)
+    lib.resume_pending_downloads()
+    assert sorted(q["filename"] for q in lib._download_queue) == ["a_2026-01.zim", "b_2026-01.zim"], "a was lost"
+
+
 def test_a_download_changed_by_hand_in_downloads_json_saved_over_keeps_the_change(tmp_path, monkeypatch):
     # As above, but the edit keeps the file's size (b's size 1000 made 2000):
     # its bytes differ, so it is not the file that list was saved over, and

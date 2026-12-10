@@ -1821,8 +1821,10 @@ def _set_aside(path, loaded, at_startup):
     moved = kind == _MISSING or copy is not None
     if not moved:
         # What downloads.json.new holds from now on is newer than this file:
-        # the records it is saved with hold all this file's good ones.
-        _beside_run.over = _over_stamp(loaded)
+        # the records it is saved with hold all this file's good ones. Only
+        # at startup: what a later read finds in it enters the next save
+        # alone, not the queue, so later saves may not stand in for it.
+        _beside_run.over = _over_stamp(loaded) if at_startup else None
     if taken is not None and not moved:
         # The list is saved to downloads.json.new itself.
         _keep_beside_before_saving_over_it(taken, records)
