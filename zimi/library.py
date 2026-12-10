@@ -1721,8 +1721,8 @@ def _read_pending_downloads(at_startup=False):
             if clean:
                 # Read at startup, with a list saved beside it.
                 _pending_file = _PENDING
-                records, taken = _take_in_beside(loaded)
-                _settle_beside(taken, records, _write_pending_downloads(also=records))
+                records, from_beside = _take_in_beside(loaded)
+                _settle_beside(from_beside, records, _write_pending_downloads(also=records))
                 return records
             return _set_aside(path, loaded, at_startup)
 
@@ -1813,9 +1813,9 @@ def _set_aside(path, loaded, at_startup):
     data = _srv.ZIMI_DATA_DIR
     kind = loaded.kind
     records = list(loaded.records)
-    taken = None
+    from_beside = None
     if at_startup and kind == _READ:
-        records, taken = _take_in_beside(loaded)
+        records, from_beside = _take_in_beside(loaded)
     copy = None
     if kind != _MISSING:
         copy = _move_aside_as_copy(path, loaded.filenames)[0]
@@ -1826,9 +1826,9 @@ def _set_aside(path, loaded, at_startup):
         # at startup: what a later read finds in it enters the next save
         # alone, not the queue, so later saves may not stand in for it.
         _beside_run.over = _over_stamp(loaded) if at_startup else None
-    if taken is not None and not moved:
+    if from_beside is not None and not moved:
         # The list is saved to downloads.json.new itself.
-        _keep_beside_before_saving_over_it(taken, records)
+        _keep_beside_before_saving_over_it(from_beside, records)
     beside = None
     if at_startup and kind != _READ:
         on_beside = _load_pending(os.path.join(data, _BESIDE))
@@ -1840,21 +1840,20 @@ def _set_aside(path, loaded, at_startup):
                 # as it may still be).
                 _beside_run.over = on_beside.over
         elif on_beside.kind != _MISSING:
-            # One Zimi cannot read stays as it is: as it cannot tell which
-            # partials it names, it keeps them all while it does.
-            _beside_run.left_unread = True
+            # One Zimi cannot read stays as it is.
+            _unread_beside_stays()
     _pending_file = _PENDING if moved else _BESIDE
     if kind == _MISSING and beside is None:
         return []
     written = _write_pending_downloads(also=records)
-    if not written and kind == _READ and not (taken and taken.in_place):
+    if not written and kind == _READ and (from_beside is None or not from_beside.in_place):
         # This file's records live only in memory now (the resume goes by
         # the list beside it as it is): no later save this run, without
         # them, may stand in for it. (Going by the list beside it in its
         # place, none of them is wanted: later saves still stand in for it.)
         _beside_run.over = None
-    if taken is not None and moved:
-        _settle_beside(taken, records, written)
+    if from_beside is not None and moved:
+        _settle_beside(from_beside, records, written)
     # Its list now in downloads.json, the one beside it goes. (After startup
     # none is left beside a file Zimi saves to.)
     if moved and beside is not None and written:
@@ -1874,6 +1873,13 @@ def _set_aside(path, loaded, at_startup):
         said += "; Zimi resumes from downloads.json.new"
     log.warning(said)
     return records
+
+
+def _unread_beside_stays():
+    """downloads.json.new, which Zimi cannot read, is left in place this
+    run. As Zimi cannot tell which partials it names, every partial is kept
+    while it is (classify_partials)."""
+    _beside_run.left_unread = True
 
 
 def _drop_beside():
@@ -1948,24 +1954,24 @@ def _all_saved(beside, records):
     return beside.kind == _READ and not beside.bad and beside.filenames <= saved
 
 
-def _said_of_beside(taken):
-    """What the log says downloads.json.new (`taken`, a _TakenIn) adds to
+def _said_of_beside(from_beside):
+    """What the log says downloads.json.new (`from_beside`, a _TakenIn) adds to
     downloads.json."""
-    beside = taken.beside
+    beside = from_beside.beside
     if beside.kind != _READ:
         return "downloads.json.new could not be read (%s): it adds nothing to downloads.json" % beside.why
-    if taken.in_place:
+    if from_beside.in_place:
         said = "downloads.json.new is used in place of downloads.json, the list it was saved over"
     else:
-        said = "downloads.json.new adds %d pending download(s) to downloads.json" % taken.added
+        said = "downloads.json.new adds %d pending download(s) to downloads.json" % from_beside.added
     if beside.bad:
         said += " and lists %d pending download(s) in a shape Zimi never saves, which do not resume" % beside.bad
     return said
 
 
-def _settle_beside(taken, records, written):
+def _settle_beside(from_beside, records, written):
     """Once the records the start goes by (`records`, with what it took in
-    from the list beside downloads.json: `taken`, from _take_in_beside; None
+    from the list beside downloads.json: `from_beside`, from _take_in_beside; None
     when there is none) are saved to downloads.json (`written`: whether
     they were), the list beside it goes: set
     aside as a copy, so the partials it names stay while the copy is kept,
@@ -1974,16 +1980,14 @@ def _settle_beside(taken, records, written):
     not come back from it; one Zimi cannot read stays as it is. Until the
     records are saved it stays as it is, for the next start. Says so once a
     run. Callers hold _download_lock."""
-    if taken is None:
+    if from_beside is None:
         return
-    beside = taken.beside
+    beside = from_beside.beside
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
-    said = _said_of_beside(taken)
+    said = _said_of_beside(from_beside)
     if not written:
         if beside.kind != _READ:
-            # As Zimi cannot tell which partials it names, it keeps them
-            # all while it stays.
-            _beside_run.left_unread = True
+            _unread_beside_stays()
         if not _beside_run.unsaved_said:
             _beside_run.unsaved_said = True
             log.warning("%s, which could not be saved: it stays for the next start", said)
@@ -2002,9 +2006,8 @@ def _settle_beside(taken, records, written):
         if copy:
             said += ", and is kept as %s" % copy
     if err and beside.kind != _READ:
-        # What it lists may still be recovered by hand: it stays, and, as
-        # Zimi cannot tell which partials it names, keeps them all while it does.
-        _beside_run.left_unread = True
+        # What it lists may still be recovered by hand: it stays.
+        _unread_beside_stays()
         said += "; it could not be set aside (%s), so it stays as it is" % err
     elif err:
         if _srv._atomic_write_json(path, {"pending": []}):
@@ -2014,16 +2017,16 @@ def _settle_beside(taken, records, written):
     log.warning(said)
 
 
-def _keep_beside_before_saving_over_it(taken, records):
+def _keep_beside_before_saving_over_it(from_beside, records):
     """With downloads.json left in place, the records the start goes by
-    (`records`, with what it took in from the list beside it: `taken`) are
+    (`records`, with what it took in from the list beside it: `from_beside`) are
     saved to downloads.json.new itself: unless they hold all it lists, it is
     copied aside first, byte for byte (moved, when it cannot be copied: a
     directory, or a file Zimi may not read), so the partials it names stay
     while the copy is kept. Says so once. Callers hold _download_lock."""
-    beside = taken.beside
+    beside = from_beside.beside
     path = os.path.join(_srv.ZIMI_DATA_DIR, _BESIDE)
-    said = _said_of_beside(taken)
+    said = _said_of_beside(from_beside)
     if _all_saved(beside, records):
         log.warning("%s, and is saved again with it", said)
         return
