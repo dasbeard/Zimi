@@ -2793,6 +2793,8 @@
   .dl-source-bt { color: var(--amber); border-color: var(--amber-border); background: var(--amber-glow); }
   /* Delta-update salvage badge: a "savings" cue, distinct from the amber BT pill. */
   .dl-source-reuse { color: #4fd1a5; border-color: rgba(79,209,165,.35); background: rgba(79,209,165,.10); }
+  /* "Moved from <host>: <reason>": a long host shortens rather than widen a phone's row. */
+  .dl-source-moved { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .dl-clear-btn:hover { border-color: var(--amber); color: var(--amber); }
   /* Card header: title left, Clear right. Replaces a float + margin-top:-28px
      that lifted the button onto the h2's line and narrowed the filter bar

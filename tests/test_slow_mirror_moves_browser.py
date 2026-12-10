@@ -1,0 +1,177 @@
+"""Slow-mirror moves in Manage, at phone width: after Zimi moves a download
+to another download mirror on its own, the row says "Moved from <host>:
+<reason>" and the activity log says so too; the setting that turns moving
+off slow download mirrors is a switch beside the speed cap, and it saves.
+
+A real server, real downloads against fake download mirrors, and Chromium at
+390 px.
+
+Run: pytest tests/test_slow_mirror_moves_browser.py -v
+"""
+
+import os
+import sys
+import threading
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import zimi.library as lib  # noqa: E402
+from download_mirrors_fixture import (  # noqa: E402,F401
+    download_mirrors,
+    download_status,
+    fake_zim,
+    manage_post,
+    speed_estimates_file,
+    wait_for,
+)
+
+PHONE = {"width": 390, "height": 844}
+MB = 1024 * 1024
+
+
+@pytest.fixture
+def served(download_mirrors, monkeypatch, tmp_path):
+    import zimi.renderer as renderer
+
+    if not renderer.browser_available():
+        pytest.skip("playwright + chromium are not usable here")
+    from http.server import ThreadingHTTPServer
+
+    import zimi.server as srv
+    from zimi import manage, p2p
+    from zimi.http import ZimHandler
+
+    monkeypatch.setattr(srv, "ZIMI_MANAGE", True, raising=False)
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 1.0, raising=False)  # 2 minutes, made 1 s
+    monkeypatch.setattr(lib, "DOWNLOAD_READ_BYTES", 16 * 1024)
+    monkeypatch.setattr(manage, "_activity", None)
+    monkeypatch.setattr(p2p, "_prefs_path", str(tmp_path / "bt_prefs.json"))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ZimHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield "http://127.0.0.1:%d" % httpd.server_address[1], download_mirrors
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def _page(pw):
+    br = pw.chromium.launch()
+    pg = br.new_context(viewport=PHONE, service_workers="block").new_page()
+    errors = []
+    pg.on("pageerror", lambda e: errors.append(str(e)))
+    return br, pg, errors
+
+
+def _shows(locator, timeout, state="visible"):
+    """Whether `locator` turns up (in `state`) within `timeout` ms."""
+    from playwright.sync_api import TimeoutError as PlaywrightTimeout
+
+    try:
+        locator.first.wait_for(state=state, timeout=timeout)
+    except PlaywrightTimeout:
+        return False
+    return True
+
+
+def _no_sideways_scroll(pg):
+    wide = pg.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth")
+    assert wide <= 0, f"the page scrolls sideways by {wide}px at 390px"
+
+
+def test_the_row_and_the_activity_log_say_when_zimi_moved_a_download(served):
+    from playwright.sync_api import sync_playwright
+
+    import zimi.server as srv
+
+    base, download_mirrors = served
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
+    us, nl = mirrors.mirrors
+    now = time.time()
+    with open(os.path.join(srv.ZIMI_DATA_DIR, "mirror_speeds.json"), "wb") as f:
+        f.write(speed_estimates_file({us.host: (10 * MB, now), nl.host: (600 * 1024, now)}))
+    us.chunk_delay = 0.2  # 80 KB/s: far under its 10 MB/s
+    nl.chunk_delay = 0.05
+    dl_id, err = lib._start_download(mirrors.meta4_url, size_bytes=len(mirrors.body))
+    assert err is None, err
+    assert wait_for(lambda: download_status(dl_id)["last_move"], timeout=30), "never moved"
+    manage_post("/manage/pause", id=dl_id)  # the row holds still
+
+    with sync_playwright() as pw:
+        br, pg, errors = _page(pw)
+        try:
+            pg.goto(base + "/?manage&lang=en")
+            pg.locator('.manage-tab[data-tab="downloads"]').click()
+            chip = pg.locator("#manage-downloads .dl-item .dl-meta .dl-source-moved")
+            assert _shows(chip, 20000), "the row has no Moved from notice"
+            assert chip.inner_text() == f"Moved from {us.host}: slow", chip.inner_text()
+            assert chip.get_attribute("title") == f"Moved from {us.host}: slow"
+            box = chip.bounding_box()
+            assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE["width"], box
+            _no_sideways_scroll(pg)
+
+            # The person moves it back by hand: the notice goes.
+            manage_post("/manage/change-mirror", id=dl_id, mirror=us.url)
+            pg.wait_for_function(
+                "() => !document.querySelector('#manage-downloads .dl-source-moved')", timeout=10000
+            )
+
+            pg.locator('.manage-tab[data-tab="history"]').click()
+            verb = pg.locator("#manage-history .act-verb", has_text="Moved to another download mirror")
+            assert _shows(verb, 10000), "the activity log does not say it moved"
+            assert verb.inner_text() == "Download · Moved to another download mirror", verb.inner_text()
+            assert "bad" not in (verb.get_attribute("class") or ""), "a move shown as a failure"
+            assert pg.locator("#manage-history .act-detail", has_text=f"slow: {us.host} -> {nl.host}").count() == 1
+            _no_sideways_scroll(pg)
+            assert not errors, errors
+        finally:
+            br.close()
+
+
+def test_the_setting_is_a_switch_beside_the_speed_cap_and_saves(served):
+    from playwright.sync_api import sync_playwright
+
+    base, _ = served
+    with sync_playwright() as pw:
+        br, pg, errors = _page(pw)
+        try:
+            sent = []
+            pg.on(
+                "request",
+                lambda r: sent.append(r.post_data_json)
+                if r.url.endswith("/manage/download-schedule") and r.method == "POST"
+                else None,
+            )
+            pg.goto(base + "/?manage=server&lang=en")
+            switch = pg.locator("#ms-dl-schedule #ms-dl-move-slow")
+            assert _shows(switch, 15000, "attached"), "no switch for moving off slow download mirrors"
+            row = pg.locator("#ms-dl-schedule .set-row", has=pg.locator("#ms-dl-move-slow"))
+            assert "Move off slow download mirrors" in row.inner_text()
+            assert switch.is_checked(), "on by default"
+            # Right after the speed cap.
+            assert pg.evaluate(
+                """() => { const speed = document.querySelector('#ms-dl-schedule .ms-dl-speed #ms-dl-speed').closest('.share-field');
+                  let el = speed.nextElementSibling;
+                  while (el && !el.querySelector('#ms-dl-move-slow')) {
+                    if (!el.classList.contains('ms-hint')) return false;
+                    el = el.nextElementSibling; }
+                  return !!el; }"""
+            ), "the switch is not beside the speed cap"
+            row.scroll_into_view_if_needed()
+            box = row.bounding_box()
+            assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE["width"], box
+            _no_sideways_scroll(pg)
+
+            row.locator(".switch").click()
+            assert wait_for(lambda: sent, timeout=5), "nothing was sent"
+            assert sent[-1] == {"move_off_slow_mirrors": False}, sent
+            assert wait_for(lambda: manage_post("/manage/download-schedule").get("move_off_slow_mirrors") is False, timeout=5)
+            # Drawn again from what the server now says.
+            pg.wait_for_function("() => !document.getElementById('ms-dl-move-slow').checked", timeout=5000)
+            pg.reload()
+            pg.locator("#ms-dl-schedule #ms-dl-move-slow").wait_for(state="attached", timeout=15000)
+            assert not pg.locator("#ms-dl-move-slow").is_checked(), "the setting did not stay off"
+            assert not errors, errors
+        finally:
+            br.close()

@@ -2229,7 +2229,9 @@ function _actRowHtml(r) {
     ? '<img src="/w/' + encodeURIComponent(zim.name) + '/-/icon" alt="" width="40" height="40" loading="lazy">'
     : (_ACT_GLYPHS[r.type] || _ACT_FALLBACK_GLYPH);
 
-  var meta = ['<span class="act-verb' + (r.outcome === 'ok' ? '' : ' bad') + '">' + esc(_actVerb(r)) + '</span>'];
+  // (a move to another download mirror is news, not a failure)
+  var bad = r.outcome !== 'ok' && r.outcome !== 'mirror_moved';
+  var meta = ['<span class="act-verb' + (bad ? ' bad' : '') + '">' + esc(_actVerb(r)) + '</span>'];
   if (r.bytes) meta.push('<span>' + fmtBytes(r.bytes) + '</span>');
   if (r.count && _ACT_COUNT_LABEL[r.type]) {
     meta.push('<span>' + esc(t(_ACT_COUNT_LABEL[r.type], {n: r.count})) + '</span>');
@@ -5937,6 +5939,12 @@ async function _renderDownloadSchedule() {
         (s.upload_throttled ? '<div class="ms-hint">' + tH('dl_upload_throttled_now') + '</div>' : '')
       : '') + '</div>';
 
+  // Moving a download off a download mirror that has become slow (errors
+  // and bad pieces move it whatever this says).
+  var slowRow = _switchRowsHtml([{ id: 'ms-dl-move-slow', title: tH('dl_move_off_slow'),
+    desc: tH('dl_move_off_slow_desc'), on: s.move_off_slow_mirrors !== false,
+    onchange: '_setMoveOffSlow(this.checked)' }]);
+
   // How many downloads run at once, HTTP and BitTorrent alike; the rest queue.
   var maxLocked = !!s.max_active_downloads_locked;
   var maxRow = '<div class="share-field ms-dl-speed"><label title="' + escAttr(t('bt_max_dl_hint')) + '">' + tH('bt_max_dl_label') + '</label>' +
@@ -5948,7 +5956,7 @@ async function _renderDownloadSchedule() {
 
   // Limits first (how many, how fast), then the nightly window with the
   // upload restriction that shares its times right under it.
-  el.innerHTML = maxRow + speedRow + toggle + lockNote + windowBlock + uploadRow;
+  el.innerHTML = maxRow + speedRow + slowRow + toggle + lockNote + windowBlock + uploadRow;
 }
 
 async function _postDownloadSchedule(body) {
@@ -5968,6 +5976,7 @@ function _setDownloadWindow() {
 function _setDownloadSpeed(input) {
   return _postDownloadSchedule({ download_kb: Math.max(0, parseInt(input.value, 10) || 0) });
 }
+function _setMoveOffSlow(on) { return _postDownloadSchedule({ move_off_slow_mirrors: !!on }); }
 function _setUploadRestrict(on) { return _postDownloadSchedule({ upload_restrict: !!on }); }
 function _setUploadTrickle(input) {
   return _postDownloadSchedule({ upload_trickle_kb: Math.max(1, parseInt(input.value, 10) || 50) });
@@ -7387,6 +7396,8 @@ function _morphAttrs(o, w) {
 var _dlRates = {};
 var _DL_RATE_SMOOTHING = 0.6;  // weight kept from the previous estimate
 var _DL_STALL_BPS = 1024;      // under this, no ETA: it would only grow
+// Why Zimi moved a download to another download mirror on its own (last_move.reason).
+var _DL_MOVE_REASONS = { slow: 'dl_move_reason_slow', error: 'dl_move_reason_error', bad_piece: 'dl_move_reason_bad_piece' };
 function _dlRecentRate(dl, now) {
   var prev = _dlRates[dl.id];
   var bytes = dl.downloaded_bytes || 0;
@@ -7731,6 +7742,16 @@ async function _refreshDownloadsInner(useCache) {
                 '" onclick="event.stopPropagation();_openChangeMirror(this,\'' + escAttr(dl.id) + '\')">' + mirrorText + '</button>'
             : '<span class="dl-mirror" title="' + escAttr(dl.mirror_host) + '">' + mirrorText + '</span>';
         }
+        // A move Zimi made on its own (slow, error, bad piece), until the
+        // person moves the download themselves.
+        var movedPill = '';
+        var moveWhy = dl.last_move && _DL_MOVE_REASONS[dl.last_move.reason];
+        if (dl.source !== 'bt' && moveWhy) {
+          movedPill = '<span class="dl-source dl-source-moved" title="' +
+              escAttr(t('dl_moved_from', {host: dl.last_move.from_host, reason: t(moveWhy)})) + '">' +
+              tHtml('dl_moved_from', {host: '<bdi>' + esc(dl.last_move.from_host) + '</bdi>', reason: tH(moveWhy)}) +
+            '</span>';
+        }
         var pauseBtn = dl.queued ? '' :
           '<button class="dl-pause-btn" onclick="pauseDownload(\'' + escAttr(dl.id) + '\',' + (dl.paused ? 'false' : 'true') + ')">' +
             (dl.paused ? tH('resume') : tH('pause')) + '</button>';
@@ -7747,7 +7768,7 @@ async function _refreshDownloadsInner(useCache) {
             : '<button class="dl-pause-btn" onclick="switchToDirect(\'' + escAttr(dl.id) + '\')" title="' + escAttr(t('dl_switch_direct_tip')) + '">' + tH('dl_switch_direct') + '</button>';
         }
         // Status chips left, controls right — the same two columns in every row.
-        h += '<div class="dl-actions"><div class="dl-meta">' + sourcePill + reusePill + mirrorInfo +
+        h += '<div class="dl-actions"><div class="dl-meta">' + sourcePill + reusePill + mirrorInfo + movedPill +
           '</div><div class="dl-btns">' + switchBtn + startNowBtn + pauseBtn +
           '<button class="dl-cancel-btn" onclick="cancelDownload(\'' + escAttr(dl.id) + '\')">' + tH('cancel') + '</button></div></div>';
       }
