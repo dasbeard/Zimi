@@ -7,6 +7,7 @@ maintain a single source of truth.
 
 import atexit
 import calendar
+import collections
 import datetime
 import glob
 import gzip
@@ -708,6 +709,8 @@ def _download_schedule_status():
         # How many downloads run at once, HTTP and BitTorrent alike.
         "max_active_downloads": _p2p.get_max_active_downloads(),
         "max_active_downloads_locked": _p2p.is_max_active_downloads_env_locked(),
+        # Whether a download moves off a download mirror that has become slow.
+        "move_off_slow_mirrors": _p2p.get_move_off_slow_mirrors(),
         # True right now: uploads are actively trickled (restrict on + outside).
         "upload_throttled": sched["upload_restrict"] and not _in_window_now(sched),
     }
@@ -2473,7 +2476,8 @@ def _lock_where(dl, target, locked):
 
 
 def _next_move(dl):
-    """The download mirror a mirror move asked for goes to, or None.
+    """The download mirror a mirror move asked for goes to, or None, and
+    why, when Zimi made the move on its own ("slow"), else None.
 
     For Fastest, every download mirror is timed again. The move stays asked
     for while that probe runs, so a Lock or a pick meanwhile applies to where
@@ -2481,8 +2485,9 @@ def _next_move(dl):
     """
     with _download_lock:  # read and taken together: a click cannot land between
         move_to = dl.pop("_move_to", None)
+        reason = dl.pop("_move_reason", None)  # a move Zimi made on its own says why
         if move_to != "fastest":
-            return move_to
+            return move_to, reason
         dl["_move_to"] = move_to  # stays asked for while its probe runs
         dl["_fastest_probe"] = True
     winner = None
@@ -2498,14 +2503,14 @@ def _next_move(dl):
         dl.pop("_fastest_probe", None)
         move_to = dl.pop("_move_to", None)
         if move_to != "fastest":
-            return move_to  # changed while the probe ran
+            return move_to, None  # changed while the probe ran
         if not dl.pop("_lock_next", False):
-            return winner
+            return winner, None
         # Lock ticked before the probe ended: on the winner, or with none,
         # where the download stays; never on nothing.
         _lock_where(dl, winner or _where_it_is(dl), True)
         _persist_pending_downloads()
-    return winner
+    return winner, None
 
 
 def _to_front(url, urls):
@@ -2579,6 +2584,10 @@ def _change_mirror(dl_id, mirror, locked=None):
         ):
             # A download mirror that sent a bad piece is never asked again.
             return "not_listed", 400
+        # A move the person asks for is no move Zimi made on its own: the
+        # notice of the last one goes, and a slow move not yet made is off.
+        dl["last_move"] = None
+        dl.pop("_move_reason", None)
         if mirror == "fastest":
             # The fastest is Zimi's pick, not a hand pick: nothing to lock.
             # A probe already running is that test: no second one.
@@ -4900,6 +4909,17 @@ STINT_MIN_SECONDS = 10
 STINT_MAX_CAPPED = 0.1
 DOWNLOAD_READ_BYTES = 65536  # asked of the connection at a time
 
+# The slow-mirror rule: a download mirror whose average speed over the last
+# SLOW_WINDOW_SECONDS of reading (paused time left out) is below
+# SLOW_FRACTION of what it is expected to do is left for another download
+# mirror expected to be at least SLOW_FASTER_BY times what it measured. With
+# none, the download stays, and the mirrors are not probed again for this
+# for SLOW_REPROBE_SECONDS.
+SLOW_WINDOW_SECONDS = 120.0
+SLOW_FRACTION = 0.25
+SLOW_FASTER_BY = 1.5
+SLOW_REPROBE_SECONDS = 600.0
+
 
 def _wait_while_paused(dl):
     """Hold while `dl` is paused (and not cancelled)."""
@@ -5116,6 +5136,120 @@ def save_before_exit():
     save_measurements_now()
 
 
+class _SlowWatch:
+    """The slow-mirror rule's window over one connection: the average speed
+    over the last SLOW_WINDOW_SECONDS of reading, paused time left out."""
+
+    def __init__(self):
+        self.paused = 0.0  # seconds paused since it began, left out of its clock
+        self.restart()
+
+    def _clock(self):
+        return time.monotonic() - self.paused
+
+    def restart(self):
+        """A fresh window, from now."""
+        self.total = 0
+        self.samples = collections.deque([(self._clock(), 0)])  # (clock, total bytes then)
+
+    def pause(self, seconds):
+        self.paused += seconds
+
+    def read(self, nbytes):
+        self.total += nbytes
+        now = self._clock()
+        if now - self.samples[-1][0] >= SLOW_WINDOW_SECONDS / 20:
+            self.samples.append((now, self.total))
+        # The oldest sample kept is the last one a whole window back.
+        while len(self.samples) > 1 and self.samples[1][0] <= now - SLOW_WINDOW_SECONDS:
+            self.samples.popleft()
+
+    def speed(self):
+        """Bytes per second over the last window, or None until a whole
+        window has passed."""
+        since, then = self.samples[0]
+        took = self._clock() - since
+        if took < SLOW_WINDOW_SECONDS:
+            return None
+        return (self.total - then) / took
+
+
+def _expected_speed(dl, url):
+    """What `url`'s download mirror is expected to serve this download, in
+    bytes per second: its speed estimate (a stale one too), under a speed
+    cap no more than the download's share of it. None: never measured."""
+    from zimi import mirrorrank
+
+    expected = mirrorrank.known_speed(url, dl.get("_probed"))
+    if expected is None:
+        return None
+    cap = _download_rate_bps()
+    if cap:
+        # The cap is one bucket every HTTP download reading draws from.
+        expected = min(expected, cap / max(1, len(_reading_now)))
+    return expected
+
+
+def _too_slow(dl, url, watch):
+    """The speed `watch` measured when the slow-mirror rule applies to
+    `url` now, else None."""
+    measured = watch.speed()
+    if measured is None:
+        return None
+    if not dl.get("mirror_locked"):  # a locked one is left only on an error
+        from zimi import p2p as _p2p
+
+        expected = _expected_speed(dl, url)
+        if (
+            expected is not None
+            and measured < SLOW_FRACTION * expected
+            and _p2p.get_move_off_slow_mirrors()  # (read once a window, when slow)
+        ):
+            return measured
+    watch.restart()  # nothing to go by: a fresh window
+    return None
+
+
+def _slow_probe_due(dl):
+    """Whether the slow-mirror rule may probe the download mirrors again."""
+    return time.monotonic() >= dl.get("_slow_probe_after", 0)
+
+
+def _slow_move_to(dl, url, measured, probe):
+    """Where a download measuring `measured` bytes per second on `url`'s
+    download mirror moves to for slowness, or None: the download mirrors
+    are ranked again (with `probe`, probing the ones with no fresh estimate;
+    then not again for SLOW_REPROBE_SECONDS), and the one expected to be
+    fastest is taken if it is expected to be SLOW_FASTER_BY times as fast."""
+    from zimi import mirrorrank
+
+    if probe:
+        dl["_slow_probe_after"] = time.monotonic() + SLOW_REPROBE_SECONDS
+        try:
+            dl["mirrors"] = _rank_download_mirrors(dl)
+        except Exception as e:
+            log.debug("mirror probe failed for %s: %r", dl["filename"], e)
+    left_out = {url, *dl.get("_mirror_failed", ()), *dl.get("_mirror_dropped", ())}
+    known = mirrorrank.fresh_estimates([u for u in dl.get("mirrors", ()) if u not in left_out], dl.get("_probed"))
+    best = max(known, key=lambda u: known[u].bps, default=None)
+    if best and known[best].bps >= SLOW_FASTER_BY * measured:
+        return best
+    return None
+
+
+def _note_move(dl, left, to, reason):
+    """A mirror move Zimi made on its own, from `left` to `to`, for `reason`
+    ("slow", "error" or "bad_piece"): the row shows it, and the download
+    activity log keeps it. Only a move between two download mirrors counts
+    (not to or from the direct URL)."""
+    mirrors = dl.get("mirrors", ())
+    if left not in mirrors or to not in mirrors:
+        return
+    from_host, to_host = urlparse(left).netloc, urlparse(to).netloc
+    dl["last_move"] = {"from_host": from_host, "to_host": to_host, "reason": reason, "at": time.time()}
+    _record_download_activity(dl, "mirror_moved", f"{reason}: {from_host} -> {to_host}")
+
+
 def _cut_for_a_move(tmp_dest, check):
     """A mirror move: what is past the last whole piece checked is cut off,
     and the next download mirror sends it again."""
@@ -5254,6 +5388,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
         check.size = total
     next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
     bad_piece = None  # where a piece that failed its checksum starts
+    # The slow-mirror rule watches a download mirror of a .meta4 download.
+    watched = bool(dl.get("_metalink")) and url in dl.get("mirrors", ())
+    watch = _SlowWatch()
     try:
         stint = _Stint(dl, url)  # first, so the finally below always ends it
         with open(tmp_dest, mode) as f:
@@ -5267,7 +5404,9 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                     stint.end()
                     if check:
                         _save_pending_downloads()  # a pause may be the last of this run
+                    paused_at = time.monotonic()
                     _wait_while_paused(dl)
+                    watch.pause(time.monotonic() - paused_at)
                     # What arrived during it comes at once and measures
                     # nothing: the next stint starts once that is read.
                     stint = _Stint(dl, url, measures=False)
@@ -5321,6 +5460,23 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                 if delay > 0:
                     stint.held_back(delay)
                     time.sleep(delay)
+                if watched:
+                    watch.read(len(chunk))
+                    measured = _too_slow(dl, url, watch)
+                    if measured is not None:
+                        probe = _slow_probe_due(dl)
+                        if probe:
+                            stint.end()  # a probe meanwhile is not reading
+                        move_to = _slow_move_to(dl, url, measured, probe)
+                        with _download_lock:
+                            if move_to and not dl.get("_move_to"):  # (a person's pick goes first)
+                                dl["_move_to"] = move_to
+                                dl["_move_reason"] = "slow"
+                        if dl.get("_move_to"):
+                            break
+                        watch.restart()  # it stays: a fresh window
+                        if probe:
+                            stint = _Stint(dl, url)
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         stint.end()  # before any new connection below begins its own
         resp.close()
@@ -5711,15 +5867,21 @@ def _download_thread(dl):
         queue = list(mirrors)
         tried_again = False
         tries = 0
+        left = None  # the download mirror the download is leaving
+        why = None  # why, when Zimi chose to leave it
         while queue:
-            move_to = _next_move(dl)
+            move_to, reason = _next_move(dl)
             if move_to:
                 # The chosen download mirror goes next; the rest keep their order.
                 queue = _to_front(move_to, queue)
+                why = reason  # (None: a move the person asked for)
             mirror_url = queue.pop(0)
             if dl.get("cancelled"):
                 _end_cancelled(dl)
                 return
+            if why and left != mirror_url:
+                _note_move(dl, left, mirror_url, why)
+            left, why = mirror_url, None
             tries += 1
             # The retry round below comes only after a first round of a .meta4 download.
             others_left = bool(queue) or (not tried_again and bool(dl.get("_metalink")))
@@ -5738,6 +5900,7 @@ def _download_thread(dl):
                 break
             last_error = err
             log.warning("Mirror failed for %s: %s", dl["filename"], err)
+            why = "bad_piece" if mirror_url in dl.get("_mirror_dropped", ()) else "error"
             if mirror_url == dl.get("_hand_picked"):
                 # Even a locked download mirror is left on an error or a bad
                 # piece; the hand pick, and its lock, end there, and a
@@ -6453,6 +6616,8 @@ def _get_downloads():
                     "mirrors": _mirror_rows(dl),
                     "mirror_locked": bool(dl.get("mirror_locked")),
                     "probing": bool(dl.get("probing")),
+                    # The last move Zimi made on its own, while the download runs.
+                    "last_move": None if done else dl.get("last_move"),
                     "size_bytes": size,
                     "total_bytes": total,
                     "downloaded_bytes": downloaded,
@@ -6487,6 +6652,7 @@ def _get_downloads():
                     "mirrors": [],
                     "mirror_locked": False,
                     "probing": False,
+                    "last_move": None,
                     "size_bytes": 0,
                     "total_bytes": total,
                     "downloaded_bytes": downloaded,

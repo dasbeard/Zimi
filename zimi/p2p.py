@@ -376,6 +376,14 @@ def get_download_limit_kb() -> int:
     return get_bt_down_limit_kb()
 
 
+def get_move_off_slow_mirrors() -> bool:
+    """Whether a running HTTP download moves off a download mirror that has
+    become slow (the slow-mirror rule). On by default; a UI setting only,
+    with no environment variable. Moves for an error or a bad piece happen
+    either way."""
+    return _read_pref("move_off_slow_mirrors", True) is not False
+
+
 def is_bt_up_env_locked() -> bool:
     return "up" in _bt_conf() or _env_explicitly_set("ZIMI_BT_UP_KB")
 

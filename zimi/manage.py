@@ -1902,7 +1902,8 @@ ACTIVITY_TYPES = (
     "restore",
     "import",
 )
-ACTIVITY_OUTCOMES = ("ok", "failed", "cancelled", "interrupted")
+# mirror_moved: a download Zimi moved to another download mirror on its own.
+ACTIVITY_OUTCOMES = ("ok", "failed", "cancelled", "interrupted", "mirror_moved")
 # Both are display fields; a runaway error string must not be able to grow the
 # journal past the size that keeps it a cheap read.
 ACTIVITY_SUBJECT_MAX = 160
@@ -7807,6 +7808,14 @@ def handle_manage_post(handler, parsed, data):
                     500, {"error": "could not save setting (config dir not writable)"}
                 )
             p2p.apply_rate_limits()
+        # Whether a download moves off a download mirror that has become slow.
+        if "move_off_slow_mirrors" in data:
+            if not isinstance(data["move_off_slow_mirrors"], bool):
+                return handler._json(400, {"error": "move_off_slow_mirrors must be true or false"})
+            if not p2p.set_pref("move_off_slow_mirrors", data["move_off_slow_mirrors"]):
+                return handler._json(
+                    500, {"error": "could not save setting (config dir not writable)"}
+                )
         return handler._json(200, _lib._download_schedule_status())
 
     elif parsed.path == "/manage/seeding-action":
