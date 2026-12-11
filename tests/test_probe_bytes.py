@@ -109,6 +109,15 @@ def _at_the_first_request(monkeypatch):
     return seen
 
 
+def test_a_piece_of_exactly_the_size_kept_is_reused(download_mirrors, monkeypatch):
+    monkeypatch.setattr(lib, "PROBE_PIECE_MAX_BYTES", PIECE)
+    mirrors = download_mirrors(countries=("us", "nl"))
+    row = _finish(_start(mirrors))
+    (chosen,) = [m for m in mirrors.mirrors if m.host in active_hosts(row)]
+    assert _real_requests(chosen) == [_FROM_PIECE_1], chosen.requests
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
 def test_after_reuse_progress_and_verified_bytes_start_at_piece_0s_size(download_mirrors, monkeypatch):
     seen = _at_the_first_request(monkeypatch)
     mirrors = download_mirrors(countries=("us", "nl"))
