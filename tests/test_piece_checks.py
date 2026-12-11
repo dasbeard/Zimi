@@ -1016,17 +1016,22 @@ def test_after_a_kill_the_restart_checks_again_at_most_the_bytes_verified_since_
 ):
     every = 4 * PIECE
     monkeypatch.setattr(lib, "VERIFIED_SAVE_BYTES", every, raising=False)
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_SECONDS", 3600.0)  # never by the timer
+    saved = _saved_verified_bytes(monkeypatch)
     mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=48))
     (us,) = mirrors.mirrors
     us.chunk_delay = 0.02
     dl_id = _start(mirrors)
     assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 20 * PIECE), "never ran"
+    during = [v for v in saved if v]  # the saves of how far it had got, before the kill
     record, have, resumed = _killed_and_restarted(mirrors, dl_id)
     trusted = record["verified_bytes"] or 0
     # Saved every 4 pieces verified: what the restart checks again (from the
     # saved point to the end of the partial) is under that, plus the piece
     # still arriving and a chunk or two read meanwhile.
     assert have - trusted < every + 2 * PIECE, (have, trusted)
+    # ...and not after every piece.
+    assert len(during) <= have // every + 2, during
     us.chunk_delay = 0
     row = _finish(resumed)
     assert row["error"] is None, row["error"]

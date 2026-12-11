@@ -1506,11 +1506,12 @@ def _write_pending_downloads(also=()):
     saved = {"pending": items}
     if _pending_file == _BESIDE and _beside_run.over is not None:
         saved["over"] = _beside_run.over
-    written = _srv._atomic_write_json(_pending_downloads_path(), saved)
-    if written:
-        for dl, item in zip(kept, items):  # (the downloads saved come first)
-            dl["_verified_saved"] = item["verified_bytes"]  # what a restart now trusts
-    return written
+    # What each download's next save of its piece checks counts from: what
+    # this one said, written or not (a disk that refuses it is asked again
+    # only after as much again, not on every read).
+    for dl, item in zip(kept, items):  # (the downloads saved come first)
+        dl["_verified_saved"] = item["verified_bytes"]
+    return _srv._atomic_write_json(_pending_downloads_path(), saved)
 
 
 def _save_pending_downloads():
