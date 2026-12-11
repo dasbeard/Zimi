@@ -6649,6 +6649,11 @@ def _handle_library_folders(handler, data):
     return handler._json(200, _library_folders_view())
 
 
+def _setting_not_saved(handler):
+    """The 500 answer for a setting the config directory would not take."""
+    return handler._json(500, {"error": "could not save setting (config dir not writable)"})
+
+
 def _handle_bt_client(handler, data):
     """POST /manage/bt-client: {kind, url, user, password?, category, paths,
     test?}.
@@ -6715,9 +6720,7 @@ def _handle_bt_client(handler, data):
         }
     )
     if not saved:
-        return handler._json(
-            500, {"error": "could not save setting (config dir not writable)"}
-        )
+        return _setting_not_saved(handler)
     log.info(
         "BitTorrent engine: %s",
         f"{btclient.label(kind)} at {btclient.loggable(url)}" if kind else "built in",
@@ -7783,9 +7786,7 @@ def handle_manage_post(handler, parsed, data):
             if not _lib._save_download_schedule(
                 enabled, start, end, upload_restrict, upload_trickle_kb
             ):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             # Whether the window just opened or scheduling was turned off,
             # release anything already waiting now — don't wait for a tick.
             threading.Thread(target=_lib._download_schedule_tick, daemon=True).start()
@@ -7804,18 +7805,14 @@ def handle_manage_post(handler, parsed, data):
             except (ValueError, TypeError):
                 return handler._json(400, {"error": "download_kb must be a number"})
             if not p2p.set_pref("bt_down_kb", kb):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             p2p.apply_rate_limits()
         # Whether a download moves off a download mirror that has become slow.
         if "move_off_slow_mirrors" in data:
             if not isinstance(data["move_off_slow_mirrors"], bool):
                 return handler._json(400, {"error": "move_off_slow_mirrors must be true or false"})
             if not p2p.set_pref("move_off_slow_mirrors", data["move_off_slow_mirrors"]):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
         return handler._json(200, _lib._download_schedule_status())
 
     elif parsed.path == "/manage/seeding-action":
@@ -7920,9 +7917,7 @@ def handle_manage_post(handler, parsed, data):
                     403, {"error": "Seeding is controlled by the ZIMI_BT env var"}
                 )
             if not p2p.set_pref("seed", bool(data["seed"])):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["seed"] = bool(data["seed"])
             # Settings govern LIVE seeds too: toggling seeding off stops the
             # running library seeds (files and intent stay); on re-seeds them.
@@ -7936,9 +7931,7 @@ def handle_manage_post(handler, parsed, data):
                     {"error": "Mirror mode is controlled by the ZIMI_BT env var"},
                 )
             if not p2p.set_pref("mirror", bool(data["mirror"])):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["mirror"] = bool(data["mirror"])
             from zimi import library as _lib
 
@@ -7966,9 +7959,7 @@ def handle_manage_post(handler, parsed, data):
                     {"error": "LAN sharing is controlled by the ZIMI_NEARBY env var"},
                 )
             if not p2p.set_pref("peer_share", bool(data["peer_share"])):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["peer_share"] = bool(data["peer_share"])
             # Nearby on or off decides announcing too, applied now.
             threading.Thread(target=_disc.apply_enabled, daemon=True).start()
@@ -7983,9 +7974,7 @@ def handle_manage_post(handler, parsed, data):
             except (ValueError, TypeError, AssertionError):
                 return handler._json(400, {"error": "Port must be 1024-65535"})
             if not p2p.set_pref("bt_port", port):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["bt_port"] = port
 
             # Apply live: respawn the sidecar on the new port + re-map UPnP
@@ -8005,9 +7994,7 @@ def handle_manage_post(handler, parsed, data):
                     403, {"error": "UPnP is controlled by the ZIMI_BT env var"}
                 )
             if not p2p.set_pref("upnp", bool(data["upnp"])):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["upnp"] = bool(data["upnp"])
         if "torrent" in data:
             if p2p.is_torrent_env_locked():
@@ -8017,9 +8004,7 @@ def handle_manage_post(handler, parsed, data):
                 )
             on = bool(data["torrent"])
             if not p2p.set_pref("torrent", on):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["torrent"] = on
             if not on:
                 # Switch off means OFF — stop the engine and its seeds now,
@@ -8049,9 +8034,7 @@ def handle_manage_post(handler, parsed, data):
                 )
             name = str(data["peer_name"]).strip()[:63]
             if not p2p.set_pref("peer_name", name):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["peer_name"] = name
             # Apply live: re-register the mDNS advertisement with the new
             # name — no restart required.
@@ -8069,9 +8052,7 @@ def handle_manage_post(handler, parsed, data):
             except (ValueError, TypeError):
                 return handler._json(400, {"error": "seed_ratio must be a number"})
             if not p2p.set_pref("seed_ratio", ratio):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["seed_ratio"] = ratio
             # Apply the new cap to every live library seed, not just future
             # adds — the ledger stops seeds already past the new ratio, and a
@@ -8098,10 +8079,7 @@ def handle_manage_post(handler, parsed, data):
                 except (ValueError, TypeError):
                     return handler._json(400, {"error": f"{_field} must be a number"})
                 if not p2p.set_pref(_field, kb):
-                    return handler._json(
-                        500,
-                        {"error": "could not save setting (config dir not writable)"},
-                    )
+                    return _setting_not_saved(handler)
                 changed[_field] = kb
         if any(k in changed for k in ("bt_up_kb", "bt_down_kb")):
             p2p.apply_rate_limits()
@@ -8119,9 +8097,7 @@ def handle_manage_post(handler, parsed, data):
                     400, {"error": "max_active_downloads must be a number"}
                 )
             if not p2p.set_pref("max_active_downloads", n):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["max_active_downloads"] = n
             # Raising the cap frees slots that nothing else would drain until a
             # download finishes — promote queued items now.
@@ -8142,9 +8118,7 @@ def handle_manage_post(handler, parsed, data):
                     400, {"error": "bt_max_connections must be a number"}
                 )
             if not p2p.set_pref("bt_max_connections", n):
-                return handler._json(
-                    500, {"error": "could not save setting (config dir not writable)"}
-                )
+                return _setting_not_saved(handler)
             changed["bt_max_connections"] = n
             p2p.apply_session_limits()
         if not changed:

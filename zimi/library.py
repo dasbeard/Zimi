@@ -5190,9 +5190,11 @@ def _expected_speed(dl, url):
     return expected
 
 
-def _too_slow(dl, url, watch):
-    """The speed `watch` measured when the slow-mirror rule applies to
-    `url` now, else None."""
+def _slow_speed_or_new_window(dl, url, watch):
+    """The speed `watch` measured when its window is slow and the
+    slow-mirror rule applies to `url` now, else None. When the rule does not
+    apply (a locked download, a download mirror never measured, the setting
+    off), `watch` also starts a fresh window."""
     from zimi import p2p as _p2p
 
     measured = watch.speed()
@@ -5234,15 +5236,15 @@ def _slow_move_to(dl, url, measured, probe):
     return None
 
 
-def _note_move(dl, left, to, reason):
-    """A mirror move Zimi made on its own, from `left` to `to`, for `reason`
+def _note_move(dl, leaving, to, reason):
+    """A mirror move Zimi made on its own, from `leaving` to `to`, for `reason`
     ("slow", "error" or "bad_piece"): the row shows it, and the download
     activity log keeps it. Only a move between two download mirrors counts
     (not to or from the direct URL)."""
     mirrors = dl.get("mirrors", ())
-    if left not in mirrors or to not in mirrors:
+    if leaving not in mirrors or to not in mirrors:
         return
-    from_host, to_host = urlparse(left).netloc, urlparse(to).netloc
+    from_host, to_host = urlparse(leaving).netloc, urlparse(to).netloc
     dl["last_move"] = {"from_host": from_host, "to_host": to_host, "reason": reason, "at": time.time()}
     _record_download_activity(dl, "mirror_moved", f"{reason}: {from_host} -> {to_host}")
 
@@ -5459,7 +5461,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                     time.sleep(delay)
                 if watched:
                     watch.read(len(chunk))
-                    measured = _too_slow(dl, url, watch)
+                    measured = _slow_speed_or_new_window(dl, url, watch)
                     if measured is not None:
                         probe = _slow_probe_due(dl)
                         if probe:
@@ -5864,7 +5866,7 @@ def _download_thread(dl):
         queue = list(mirrors)
         tried_again = False
         tries = 0
-        left = None  # the download mirror the download is leaving
+        leaving = None  # the download mirror the download is leaving
         why = None  # why, when Zimi chose to leave it
         while queue:
             move_to, reason = _next_move(dl)
@@ -5876,9 +5878,9 @@ def _download_thread(dl):
             if dl.get("cancelled"):
                 _end_cancelled(dl)
                 return
-            if why and left != mirror_url:
-                _note_move(dl, left, mirror_url, why)
-            left = mirror_url
+            if why and leaving != mirror_url:
+                _note_move(dl, leaving, mirror_url, why)
+            leaving = mirror_url
             tries += 1
             # The retry round below comes only after a first round of a .meta4 download.
             others_left = bool(queue) or (not tried_again and bool(dl.get("_metalink")))
