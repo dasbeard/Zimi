@@ -89,15 +89,17 @@ def _when_the_probe_ends(monkeypatch, then):
 
 def _at_the_first_request(monkeypatch):
     """What the download shows as its first real request goes out: its row's
-    downloaded_bytes and the verified_bytes a restart would read."""
+    downloaded_bytes and the verified_bytes a restart would read, were Zimi
+    to leave then (what the exit hook saves)."""
     import json
 
+    monkeypatch.setattr(lib, "_exiting", False)  # restored after the test
     seen = []
     real = lib._download_from_url
 
     def first(dl, url, tmp_dest, *a, **k):
         if not seen:
-            lib._save_pending_downloads()
+            lib.note_exiting()
             with open(lib._pending_downloads_path()) as f:
                 saved = json.load(f)["pending"][0]
             seen.append((download_status(dl["id"])["downloaded_bytes"], saved["verified_bytes"]))

@@ -5929,8 +5929,9 @@ def _download_thread(dl):
         # order when there is nothing to probe); the direct URL (a redirector
         # to one of them) comes after every one of them, as the last resort.
         if dl.get("_metalink"):
-            # A fresh download keeps what its probe brought of piece 0.
-            pieces = None if os.path.exists(tmp_dest) else {}
+            # A fresh download keeps what its probe brought of piece 0, when
+            # its .meta4 has the checksum to check it by.
+            pieces = None if os.path.exists(tmp_dest) or not metalink else {}
             try:
                 dl["mirrors"] = _rank_download_mirrors(dl, pieces=pieces)
             except Exception as e:
@@ -6181,16 +6182,19 @@ def _start_with_probe_piece(dl, tmp_dest, mirrors, pieces):
     first request then asks for the rest. `pieces` is emptied either way."""
     metalink = _piece_checksums(dl)
     order = [u for u in mirrors if u in pieces] + [u for u in pieces if u not in mirrors]
-    piece = None
-    if metalink:
-        want = metalink.piece_hashes[0].lower()
-        piece = next((pieces[u] for u in order if hashlib.sha1(pieces[u]).hexdigest() == want), None)
+    piece = next((pieces[u] for u in order if _passes_piece_0(dl, metalink, pieces[u])), None)
     pieces.clear()  # (each is a piece's worth of memory)
     if piece is None:
         return
     with open(tmp_dest, "wb") as f:
         f.write(piece)
     dl["_verified_bytes"] = dl["downloaded_bytes"] = len(piece)
+
+
+def _passes_piece_0(dl, metalink, body):
+    """Whether `body` is the file's whole piece 0, by its piece checksum."""
+    check = _PieceCheck(metalink, 0, metalink.size or dl.get("size_bytes") or 0)
+    return check.feed(body) is None and check.verified == len(body) > 0
 
 
 def _fetch_mirrors(meta4_url):
