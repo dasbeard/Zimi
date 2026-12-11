@@ -5971,11 +5971,17 @@ async function _renderDownloadSchedule() {
 }
 
 async function _postDownloadSchedule(body) {
+  // Drawn again from what the server has saved either way; a save it
+  // refused is said, in its words when it gave some.
   try {
-    await manageFetch('/manage/download-schedule', {
+    const r = await manageFetch('/manage/download-schedule', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
     });
-  } catch (e) {}
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      _showToast(data && typeof data.error === 'string' ? t('save_failed') + ': ' + data.error : t('save_failed'));
+    }
+  } catch (e) { _showToast(t('save_failed')); }
   _renderDownloadSchedule();
 }
 function _setDownloadScheduleEnabled(on) { return _postDownloadSchedule({ enabled: !!on }); }

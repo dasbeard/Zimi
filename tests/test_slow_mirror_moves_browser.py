@@ -346,3 +346,45 @@ def test_a_journal_move_with_a_reason_zimi_does_not_know_still_shows_the_activit
             assert not errors, errors
         finally:
             br.close()
+
+
+def test_a_setting_the_config_directory_will_not_take_says_so_and_the_switch_shows_what_is_saved(
+    served, monkeypatch, tmp_path
+):
+    from playwright.sync_api import sync_playwright
+
+    from zimi import p2p
+
+    base, _ = served
+    # A config directory Zimi may read but not write.
+    config = tmp_path / "readonly-config"
+    config.mkdir()
+    monkeypatch.setattr(p2p, "_prefs_path", str(config / "bt_prefs.json"))
+    config.chmod(0o555)
+    try:
+        with sync_playwright() as pw:
+            br, pg, errors = _page(pw)
+            try:
+                pg.goto(base + "/?manage=server&lang=en")
+                switch = pg.locator("#ms-dl-schedule #ms-dl-move-slow")
+                assert _shows(switch, 15000, "attached"), "no switch for moving off slow download mirrors"
+                assert switch.is_checked()
+                row = pg.locator("#ms-dl-schedule .set-row", has=pg.locator("#ms-dl-move-slow"))
+                row.scroll_into_view_if_needed()
+                with pg.expect_response(
+                    lambda r: r.url.endswith("/manage/download-schedule") and r.request.method == "POST"
+                ) as answer:
+                    row.locator(".switch").click()
+                assert answer.value.status == 500, answer.value.status
+                # The person is told, in the server's words, and the switch
+                # is drawn from what is saved: still on.
+                said = pg.get_by_text("Couldn't save: could not save setting (config dir not writable)")
+                assert _shows(said, 5000), "nothing said the setting was not saved"
+                pg.wait_for_function("() => document.getElementById('ms-dl-move-slow').checked", timeout=5000)
+                assert p2p.get_move_off_slow_mirrors() is True
+                _no_sideways_scroll(pg)
+                assert not errors, errors
+            finally:
+                br.close()
+    finally:
+        config.chmod(0o755)
