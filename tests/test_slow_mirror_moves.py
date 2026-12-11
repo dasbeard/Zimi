@@ -277,6 +277,37 @@ def test_downloads_sharing_a_speed_cap_are_not_moved_for_getting_their_share(
     _finish(b)
 
 
+def test_the_one_download_left_reading_when_the_others_pause_together_is_not_moved(
+    download_mirrors, speed_cap, monkeypatch
+):
+    monkeypatch.setenv("ZIMI_MAX_CONCURRENT_DOWNLOADS", "5")
+    # Under 60% (rather than a quarter) of what it is expected to do is slow,
+    # so a share of the cap is told apart from the whole cap whatever the
+    # cap lets through in bursts.
+    monkeypatch.setattr(lib, "SLOW_FRACTION", 0.6, raising=False)
+    first = download_mirrors(countries=("us", "nl"), body=fake_zim(24))
+    files = [first] + [
+        download_mirrors(same_mirrors_as=first, filename=f"file{i}_2026-01.zim") for i in range(2, 6)
+    ]
+    us, nl = first.mirrors
+    now = time.time()
+    _estimates(**{us.host: (10 * MB, now), nl.host: (600 * 1024, now)})
+    speed_cap(400)  # each of the five gets about 80 KB/s
+    us.chunk_delay = 0.03  # about 530 KB/s each: the cap holds them back
+    ids = [_start(f) for f in files]
+    assert wait_for(lambda: all(active_hosts(download_status(d)) == [us.host] for d in ids))
+    time.sleep(2)  # a whole window, and more, of five reading
+    with lib._download_lock:
+        for dl_id in ids[1:]:
+            lib._active_downloads[dl_id]["paused"] = True
+        lib._persist_pending_downloads()
+    # The last window had five reading: its average is its share of the cap,
+    # not a quarter of the whole cap it may now have.
+    _stays_unmoved(2, ids[0])
+    assert active_hosts(download_status(ids[0])) == [us.host]
+
+
+
 def test_a_locked_download_mirror_is_never_left_for_slowness_only_for_an_error(download_mirrors):
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
     us, nl = mirrors.mirrors

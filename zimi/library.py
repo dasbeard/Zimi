@@ -5145,7 +5145,8 @@ def save_before_exit():
 
 class _SlowWatch:
     """The slow-mirror rule's window over one connection: the average speed
-    over the last SLOW_WINDOW_SECONDS of reading, paused time left out."""
+    over the last SLOW_WINDOW_SECONDS of reading, paused time left out, and
+    the most HTTP downloads reading at once in that time."""
 
     def __init__(self):
         self.paused = 0.0  # seconds paused since it began, left out of its clock
@@ -5157,16 +5158,21 @@ class _SlowWatch:
     def restart(self):
         """A fresh window, from now."""
         self.total = 0
-        self.samples = collections.deque([(self._clock(), 0)])  # (clock, total bytes then)
+        self.readers = 1  # the most reading at once since the last sample
+        # (clock, total bytes then, the most reading at once in the stretch it ends)
+        self.samples = collections.deque([(self._clock(), 0, 1)])
 
     def pause(self, seconds):
         self.paused += seconds
 
-    def read(self, nbytes):
+    def read(self, nbytes, readers=1):
+        """`nbytes` read, with `readers` HTTP downloads reading now, this one included."""
         self.total += nbytes
+        self.readers = max(self.readers, readers)
         now = self._clock()
         if now - self.samples[-1][0] >= SLOW_WINDOW_SECONDS / 20:
-            self.samples.append((now, self.total))
+            self.samples.append((now, self.total, self.readers))
+            self.readers = readers
         # The oldest sample kept is the last one a whole window back.
         while len(self.samples) > 1 and self.samples[1][0] <= now - SLOW_WINDOW_SECONDS:
             self.samples.popleft()
@@ -5174,17 +5180,22 @@ class _SlowWatch:
     def speed(self):
         """Bytes per second over the last window, or None until a whole
         window has passed."""
-        since, then = self.samples[0]
+        since, then, _ = self.samples[0]
         took = self._clock() - since
         if took < SLOW_WINDOW_SECONDS:
             return None
         return (self.total - then) / took
 
+    def most_readers(self):
+        """The most HTTP downloads reading at once over the last window."""
+        return max([self.readers] + [r for _, _, r in list(self.samples)[1:]])
 
-def _expected_speed(dl, url):
+
+def _expected_speed(dl, url, readers):
     """What `url`'s download mirror is expected to serve this download, in
     bytes per second: its speed estimate (a stale one too), under a speed
-    cap no more than the download's share of it. None: never measured."""
+    cap no more than the download's share of it with `readers` HTTP
+    downloads reading. None: never measured."""
     from zimi import mirrorrank
 
     expected = mirrorrank.known_speed(url, dl.get("_probed"))
@@ -5193,7 +5204,7 @@ def _expected_speed(dl, url):
     cap = _download_rate_bps()
     if cap:
         # The cap is one bucket every HTTP download reading draws from.
-        expected = min(expected, cap / max(1, len(_reading_now)))
+        expected = min(expected, cap / max(1, readers))
     return expected
 
 
@@ -5207,7 +5218,8 @@ def _slow_speed_or_new_window(dl, url, watch):
     measured = watch.speed()
     if measured is None:
         return None
-    expected = None if dl.get("mirror_locked") else _expected_speed(dl, url)  # (locked: left only on an error)
+    # (locked: left only on an error)
+    expected = None if dl.get("mirror_locked") else _expected_speed(dl, url, watch.most_readers())
     if expected is not None and measured >= SLOW_FRACTION * expected:
         return None  # fast enough: the window slides on
     if expected is not None and _p2p.get_move_off_slow_mirrors():  # (read once a window, when slow)
@@ -5487,7 +5499,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                     stint.held_back(delay)
                     time.sleep(delay)
                 if watched:
-                    watch.read(len(chunk))
+                    watch.read(len(chunk), len(_reading_now))
                     measured = _slow_speed_or_new_window(dl, url, watch)
                     if measured is not None:
                         probe = _slow_probe_due(dl)
