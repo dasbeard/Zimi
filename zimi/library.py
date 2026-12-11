@@ -5975,7 +5975,9 @@ def _download_thread(dl):
                 _start_with_probe_piece(dl, tmp_dest, probe_piece)
         success = False
         last_error = None
-        queue = list(mirrors)
+        # One dropped for a bad piece (before a restart too) is never asked
+        # again this download, in any round; the direct URL still is.
+        queue = [u for u in mirrors if u not in dl.get("_mirror_dropped", ())]
         tried_again = False
         tries = 0
         leaving = None  # the download mirror the download is leaving

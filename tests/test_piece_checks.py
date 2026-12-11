@@ -1011,6 +1011,64 @@ def test_a_mirror_dropped_for_a_bad_piece_is_not_asked_again_after_a_restart(dow
     assert _finished_bytes(mirrors) == mirrors.body
 
 
+def _dropped_then_restarted(download_mirrors):
+    """us dropped for a bad piece, then a kill while nl sends the rest, and
+    the restart. Returns the mirrors and the resumed download's id; nl
+    answers 503 from the restart on."""
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=24))
+    us, nl = mirrors.mirrors
+    us.corrupt_piece = 2
+    nl.chunk_delay = 0.05  # long enough to be killed on it
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 6 * PIECE), "never ran on nl"
+    assert _states(download_status(dl_id))[us.host] == ("dropped", "bad_piece")
+    nl.fail_status = 503  # its reply under way goes on; whatever it is asked next fails
+    _, _, resumed = _killed_and_restarted(mirrors, dl_id)
+    return mirrors, resumed
+
+
+def test_after_a_restart_a_dropped_mirror_is_passed_over_for_the_direct_url(download_mirrors):
+    mirrors, resumed = _dropped_then_restarted(download_mirrors)
+    us, nl = mirrors.mirrors
+    row = _finish(resumed)
+    assert row["error"] is None, row["error"]
+    assert us.requests == [], "a dropped mirror was asked again after the restart"
+    assert mirrors.origin.requests, "the direct URL was never tried"
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_after_a_restart_with_every_other_source_failing_a_dropped_mirror_is_still_not_asked(download_mirrors):
+    import zimi.server as srv
+
+    mirrors, resumed = _dropped_then_restarted(download_mirrors)
+    us, nl = mirrors.mirrors
+    mirrors.origin.fail_status = 503
+    row = _finish(resumed)
+    assert row["error"], "the download did not fail"
+    for detail in ("127.0.0.1", "503", "HTTP", "piece", "Last"):
+        assert detail not in row["error"], f"{detail!r} in {row['error']!r}"
+    assert us.requests == [], "a dropped mirror was asked again after the restart"
+    assert os.path.exists(os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp")), "the partial was deleted"
+
+
+def test_retry_after_every_source_failed_may_use_a_mirror_dropped_before(download_mirrors):
+    # Retry (the row's button: Download again) starts with a clean slate:
+    # nothing dropped, so us, the only source that answers, sends the rest.
+    from download_mirrors_fixture import manage_post
+
+    mirrors, resumed = _dropped_then_restarted(download_mirrors)
+    us, nl = mirrors.mirrors
+    mirrors.origin.fail_status = 503
+    row = _finish(resumed)
+    assert row["error"], "the download did not fail"
+    assert us.requests == [], "a dropped mirror was asked again after the restart"
+    row = _finish(manage_post("/manage/download", url=mirrors.meta4_url)["id"])
+    assert row["error"] is None, row["error"]
+    assert us.requests, "Retry never asked the mirror dropped before"
+    assert _states(row)[us.host][0] != "dropped"
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
 def test_after_a_kill_the_restart_checks_again_at_most_the_bytes_verified_since_the_last_save(
     download_mirrors, monkeypatch
 ):
