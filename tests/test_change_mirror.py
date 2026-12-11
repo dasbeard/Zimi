@@ -1003,7 +1003,7 @@ def test_a_fastest_click_racing_the_next_move_is_never_taken_for_a_url(download_
     racing["probing"] = False
     lib._active_downloads[dl_id] = racing
     try:
-        moved_to = lib._next_move(racing)
+        moved_to, _ = lib._next_move(racing)
     finally:
         if clicks:
             clicks[0].join(5)
