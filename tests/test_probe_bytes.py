@@ -366,3 +366,41 @@ def test_a_probe_piece_of_a_cancelled_download_never_overwrites_the_partial_of_i
     manage_post("/manage/resume", id=again)
     _finish(again)
     assert _finished_bytes(mirrors) == mirrors.body
+
+
+# ── memory ──
+
+
+def _held_by_downloads(snapshot):
+    """Bytes allocated in the download engine and its mirror probe that are
+    still alive at `snapshot` (a tracemalloc snapshot)."""
+    import tracemalloc
+
+    files = [tracemalloc.Filter(True, lib.__file__), tracemalloc.Filter(True, mirrorrank.__file__)]
+    return sum(s.size for s in snapshot.filter_traces(files).statistics("filename"))
+
+
+def test_a_download_paused_in_its_probe_holds_at_most_one_piece(download_mirrors):
+    import tracemalloc
+
+    from download_mirrors_fixture import manage_post
+
+    mirrors = download_mirrors(countries=("us", "nl", "fr", "de"))
+    tracemalloc.start()
+    try:
+        dl_id = _held_in_its_probe(mirrors)
+        brought = mirrors.mirrors[:3]  # each brings piece 0 whole; the last stays silent
+        for m in brought:
+            m.stall_after = None
+        assert wait_for(lambda: all(m.sent == PIECE for m in brought)), "piece 0 never came"
+        manage_post("/manage/pause", id=dl_id)
+        assert wait_for(lambda: not download_status(dl_id)["probing"]), "the probe went on"
+        held = _held_by_downloads(tracemalloc.take_snapshot())
+    finally:
+        tracemalloc.stop()
+    assert held < 2 * PIECE, f"{held} bytes held while paused: more than one piece"
+    for m in mirrors.mirrors:
+        m.stall_after = None
+    manage_post("/manage/resume", id=dl_id)
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body

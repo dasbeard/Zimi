@@ -287,7 +287,7 @@ def record(url, bps, weight=BLEND_WEIGHT):
 # ── ranking ──
 
 
-def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None, pieces=None):
+def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None, keep_piece=None):
     """`urls` (download mirrors in Kiwix's order), fastest first.
 
     The ranking is by speed estimate. Only the download mirrors with no
@@ -304,9 +304,10 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
     download's own probe results; while fresh, each counts in place of its
     download mirror's saved estimate (it is known: not probed again unless
     asked). It gets an Estimate for each download mirror this probe timed,
-    and loses the one of each it probed but could not time. `pieces` (a
-    dict): gets the bytes of each download mirror whose probe brought the
-    whole `probe_bytes` (for the download to check and keep).
+    and loses the one of each it probed but could not time.
+    `keep_piece(url, body)`: offered the bytes of each probe that brought
+    the whole `probe_bytes` while the probe ran, as it arrives (for the
+    download to check, and keep or drop at once).
     """
     from zimi import p2p
 
@@ -324,7 +325,7 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
     )
     first = []  # what a person asked to test goes by this probe, not older ones
     if probe:
-        found = _probe_all(unknown, probe_bytes, stop, pieces)
+        found = _probe_all(unknown, probe_bytes, stop, keep_piece)
         if not stop():  # a probe Pause cut short measured too little to keep
             for url, bps in found.items():
                 # Probed at once, they shared the line: each counts for less.
@@ -347,20 +348,20 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
 class _ProbeRun:
     """What every probe of one run shares: when it ends, and what it found."""
 
-    def __init__(self, urls, stop, keep=False):
+    def __init__(self, urls, stop, keep=None):
         self.deadline = time.monotonic() + PROBE_CAP_SECONDS
         self.stop = stop
         self.received = {url: 0 for url in urls}  # bytes so far, per mirror
         self.finished = {}  # url -> bytes per second, for whole pieces
         self.failed = set()
         self.over = False  # the run has ended: its probes stop reading
-        self.bodies = {} if keep else None  # url -> bytes, for whole pieces kept
+        self.keep = keep  # offered each whole piece: keep_piece(url, body)
 
 
-def _probe_all(urls, probe_bytes, stop, pieces=None):
+def _probe_all(urls, probe_bytes, stop, keep_piece=None):
     """{url: bytes per second} for each mirror the probe could time, by the
-    cap or by `stop()`, whichever comes first. `pieces` (a dict), when
-    given, gets the bytes of each whole piece received by then.
+    cap or by `stop()`, whichever comes first. `keep_piece(url, body)`, when
+    given, is offered each whole piece as it arrives, until then.
 
     A probe still receiving when the time is up is timed by what it received
     so far: on a link too slow for every mirror to send a whole piece within
@@ -368,7 +369,7 @@ def _probe_all(urls, probe_bytes, stop, pieces=None):
     failed, or whose mirror ended the reply early, is not timed.
     """
     started = time.monotonic()
-    run = _ProbeRun(urls, stop, keep=pieces is not None)
+    run = _ProbeRun(urls, stop, keep=keep_piece)
     threads = [
         threading.Thread(target=_probe, args=(u, probe_bytes, run), daemon=True)
         for u in urls
@@ -382,8 +383,6 @@ def _probe_all(urls, probe_bytes, stop, pieces=None):
             break
         alive[0].join(min(0.1, left))
     run.over = True  # whatever stop() says later (Resume), this run is done
-    if pieces is not None:
-        pieces.update(run.bodies)
     elapsed = max(time.monotonic() - started, 1e-6)
     speeds = dict(run.finished)
     for url in urls:
@@ -398,7 +397,8 @@ def _probe(url, nbytes, run):
     Records the rate in `run.finished` once the whole piece arrived, or the
     url in `run.failed` when the request failed or the mirror ended the reply
     early. Stops reading at the deadline or when `run.stop()` turns true.
-    With `run.bodies` kept, a whole piece's bytes go there too.
+    With `run.keep`, a whole piece's bytes are offered to it, before the
+    run ends; the probe holds them no longer.
     """
     from zimi import library
     from zimi import server as srv
@@ -412,7 +412,7 @@ def _probe(url, nbytes, run):
         with urllib.request.urlopen(
             req, timeout=max(0.1, run.deadline - start), context=srv.SSL_CTX
         ) as resp:
-            body = bytearray() if run.bodies is not None else None
+            body = bytearray() if run.keep is not None else None
             while run.received[url] < nbytes:
                 if run.over or time.monotonic() >= run.deadline or run.stop():
                     return  # still receiving: timed by what arrived
@@ -430,5 +430,5 @@ def _probe(url, nbytes, run):
         run.failed.add(url)
         return
     run.finished[url] = nbytes / max(time.monotonic() - start, 1e-6)
-    if body is not None:
-        run.bodies[url] = body
+    if body is not None and not run.over:
+        run.keep(url, body)
