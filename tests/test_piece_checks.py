@@ -960,3 +960,52 @@ def _zim_dir():
     import zimi.server as srv
 
     return srv.ZIM_DIR
+
+
+# ── a kill, and the restart after it ──
+
+
+def _killed_and_restarted(mirrors, dl_id):
+    """Zimi killed (no stop-time save) while `dl_id` runs, then started
+    again: the pending-downloads file and the partial as the kill left them,
+    then the restart's resume. Returns the record the kill left, the length
+    of the partial, and the resumed download's id."""
+    import json
+
+    import zimi.server as srv
+
+    tmp = os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp")
+    with open(lib._pending_downloads_path(), "rb") as f:
+        saved = f.read()
+    with open(tmp, "rb") as f:
+        partial = f.read()
+    # The killed run's thread goes, leaving nothing of its own behind.
+    assert lib._cancel_download(dl_id)[0] == "cancelling"
+    assert wait_for(lambda: download_status(dl_id)["done"]), "never stopped"
+    with open(lib._pending_downloads_path(), "wb") as f:
+        f.write(saved)
+    with open(tmp, "wb") as f:
+        f.write(partial)
+    for m in mirrors.mirrors:
+        m.requests.clear()
+    (record,) = json.loads(saved)["pending"]
+    assert lib.resume_pending_downloads() == 1
+    resumed = next(i for i, d in lib._active_downloads.items() if d["filename"] == mirrors.filename and not d["done"])
+    return record, len(partial), resumed
+
+
+def test_a_mirror_dropped_for_a_bad_piece_is_not_asked_again_after_a_restart(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(n_pieces=24))
+    us, nl = mirrors.mirrors
+    us.corrupt_piece = 2
+    nl.chunk_delay = 0.05  # long enough to be killed on it
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 6 * PIECE), "never ran on nl"
+    assert _states(download_status(dl_id))[us.host] == ("dropped", "bad_piece")
+    _, _, resumed = _killed_and_restarted(mirrors, dl_id)
+    nl.chunk_delay = 0
+    row = _finish(resumed)
+    assert row["error"] is None, row["error"]
+    assert us.requests == [], "a dropped mirror was asked again after the restart"
+    assert _states(row)[us.host] == ("dropped", "bad_piece")
+    assert _finished_bytes(mirrors) == mirrors.body

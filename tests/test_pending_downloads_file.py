@@ -68,6 +68,7 @@ def _record(**fields):
         "verified_bytes": None,
         "mirror": None,
         "mirror_locked": False,
+        "dropped": [],
         "probed": {},
         **fields,
     }
@@ -94,6 +95,8 @@ BAD_FIELDS = {
     "a checksum that is not text": {"sha256": 7},
     "a download mirror that is not text": {"mirror": 5},
     "a lock that is not true or false": {"mirror_locked": "yes"},
+    "dropped download sources that are not a list": {"dropped": "https://a.example/a_2026-01.zim"},
+    "a dropped download source that is not text": {"dropped": [5]},
 }
 BAD_RECORDS = {"a pending entry that is not a record": "1"}
 for _name, _fields in BAD_FIELDS.items():
@@ -1595,7 +1598,7 @@ def test_a_directory_named_as_a_copy_cut_short_stays_and_the_sweep_goes_on(tmp_p
 def _in_an_older_shape(record):
     """`record` as an older Zimi saved it: no piece checks, download mirror
     or probe results."""
-    return {k: v for k, v in record.items() if k not in ("verified_bytes", "mirror", "mirror_locked", "probed")}
+    return {k: v for k, v in record.items() if k not in ("verified_bytes", "mirror", "mirror_locked", "dropped", "probed")}
 
 
 def test_starts_beside_a_file_in_an_older_shape_that_cannot_be_set_aside_never_push_out_real_copies(

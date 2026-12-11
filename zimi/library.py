@@ -1480,6 +1480,9 @@ def _write_pending_downloads(also=()):
                 # choice), and whether it is locked.
                 "mirror": dl.get("_hand_picked"),
                 "mirror_locked": bool(dl.get("mirror_locked")),
+                # The download sources dropped for a bad piece: never asked
+                # again for this download, a restart included.
+                "dropped": sorted(dl.get("_mirror_dropped", ())),
                 # Paused by hand: it stays paused after a restart, and asks
                 # for nothing until it is resumed.
                 "paused": bool(dl.get("paused")),
@@ -1590,6 +1593,7 @@ def resume_pending_downloads():
                     mirror=it.get("mirror"),
                     mirror_locked=it.get("mirror_locked"),
                     probed=it.get("probed"),
+                    dropped=it.get("dropped"),
                 )
             else:
                 dl_id, err = _start_import(it["url"], it.get("size_bytes"))
@@ -1674,6 +1678,7 @@ _SAVED_FIELDS = {
     "mirror_locked": lambda value: isinstance(value, bool),
     "paused": lambda value: isinstance(value, bool),
     "size_bytes": _is_size_or_none,
+    "dropped": lambda value: isinstance(value, list) and all(_is_text(url) for url in value),
 }
 
 
@@ -5578,6 +5583,7 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
         # direct URL is Kiwix's redirector; the listed download mirror it
         # landed on sent the piece, so that one goes too.
         dl.setdefault("_mirror_dropped", set()).update({url, resp.geturl()})
+        _save_pending_downloads()  # a restart must not ask it again either
         return False, f"Bad piece at byte {bad_piece} from {urlparse(url).hostname}"
     if dl.get("cancelled"):
         return True, "Cancelled"
@@ -6489,7 +6495,14 @@ def _offline_refusal():
 
 
 def _start_download(
-    url, size_bytes=None, actor=None, verified_bytes=None, mirror=None, mirror_locked=None, probed=None
+    url,
+    size_bytes=None,
+    actor=None,
+    verified_bytes=None,
+    mirror=None,
+    mirror_locked=None,
+    probed=None,
+    dropped=None,
 ):
     """Start a background download via urllib. Returns (download_id, error).
 
@@ -6506,6 +6519,8 @@ def _start_download(
     locked.
     `probed`: what its own mirror probes measured before a restart, as
     saved (mirrorrank.probe_results_to_save).
+    `dropped`: the download sources it dropped for a bad piece before a
+    restart; they stay dropped.
     """
     refused = _offline_refusal()
     if refused:
@@ -6553,6 +6568,8 @@ def _start_download(
         extra["mirror_locked"] = mirror_locked is True
     from zimi import mirrorrank
 
+    if dropped:
+        extra["_mirror_dropped"] = set(dropped)
     probe_results = mirrorrank.probe_results_from_saved(probed)
     if probe_results:
         extra["_probed"] = probe_results
