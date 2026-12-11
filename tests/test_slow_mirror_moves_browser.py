@@ -380,7 +380,9 @@ def test_a_setting_the_config_directory_will_not_take_says_so_and_the_switch_sho
                 # is drawn from what is saved: still on.
                 said = pg.get_by_text("Couldn't save: could not save setting (config dir not writable)")
                 assert _shows(said, 5000), "nothing said the setting was not saved"
-                pg.wait_for_function("() => document.getElementById('ms-dl-move-slow').checked", timeout=5000)
+                assert wait_for(lambda: pg.locator("#ms-dl-move-slow").is_checked(), timeout=5), (
+                    "the switch does not show the saved setting"
+                )
                 assert p2p.get_move_off_slow_mirrors() is True
                 _no_sideways_scroll(pg)
                 assert not errors, errors
