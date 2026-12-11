@@ -5644,7 +5644,8 @@ def _record_download_activity(dl, outcome, detail="", move=None):
     resumed one is genuinely the server's doing).
 
     `move`: a mirror move Zimi made on its own ({"reason", "from_host",
-    "to_host"}); it moved no file, so no size goes with it.
+    "to_host"}); it moved no file, so no size goes with it, and it is the
+    server's doing, whoever started the download.
     """
     tag = dl.get("_activity") or {}
     try:
@@ -5655,7 +5656,7 @@ def _record_download_activity(dl, outcome, detail="", move=None):
             download_subject(dl),
             outcome=outcome,
             detail=detail,
-            actor=tag.get("actor"),
+            actor=None if move else tag.get("actor"),
             size_bytes=None if move else dl.get("total_bytes") or dl.get("size_bytes"),
             move=move,
         )

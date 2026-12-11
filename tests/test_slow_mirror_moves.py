@@ -60,8 +60,8 @@ def _estimates(**by_host):
         f.write(speed_estimates_file(by_host))
 
 
-def _start(mirrors):
-    dl_id, err = lib._start_download(mirrors.meta4_url, size_bytes=len(mirrors.body))
+def _start(mirrors, actor=None):
+    dl_id, err = lib._start_download(mirrors.meta4_url, size_bytes=len(mirrors.body), actor=actor)
     assert err is None, err
     return dl_id
 
@@ -154,6 +154,9 @@ def _break(mirror, reason):
         mirror.corrupt_piece = 2
 
 
+_PERSON = {"kind": "user", "name": "admin"}  # whoever started the download
+
+
 @pytest.mark.parametrize("reason", ["slow", "error", "bad_piece"])
 def test_each_move_zimi_makes_on_its_own_is_shown_on_the_row_and_logged_once(download_mirrors, reason):
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(16))
@@ -162,7 +165,7 @@ def test_each_move_zimi_makes_on_its_own_is_shown_on_the_row_and_logged_once(dow
     _estimates(**{us.host: (10 * MB, now), nl.host: (600 * 1024, now)})
     nl.chunk_delay = SLOW
     _break(us, reason)
-    dl_id = _start(mirrors)
+    dl_id = _start(mirrors, actor=_PERSON)
     move = _moved(dl_id)
     assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, reason), move
     row = _finish(dl_id)
@@ -176,6 +179,8 @@ def test_each_move_zimi_makes_on_its_own_is_shown_on_the_row_and_logged_once(dow
     assert moves[0].get("move") == {"reason": reason, "from_host": us.host, "to_host": nl.host}, moves[0]
     assert "bytes" not in moves[0], moves[0]
     assert moves[0]["detail"] == f"{reason}: {us.host} -> {nl.host}", moves[0]
+    # Zimi made the move, not the person who started the download.
+    assert moves[0]["actor"] == {"kind": "server", "name": None}, moves[0]
 
 
 @pytest.mark.parametrize("asked", ["manual", "fastest"])
