@@ -5970,9 +5970,8 @@ def _download_thread(dl):
                 # lock, and a restart must not bring it back.
                 _clear_hand_pick(dl)
                 _save_pending_downloads()
-            piece = probe_piece.take() if probe_piece is not None else None
-            if piece and not dl.get("cancelled"):
-                _start_with_probe_piece(dl, tmp_dest, piece)
+            if probe_piece is not None and not dl.get("cancelled"):
+                _start_with_probe_piece(dl, tmp_dest, probe_piece)
         success = False
         last_error = None
         queue = list(mirrors)
@@ -6242,10 +6241,13 @@ class _ProbePiece:
         return body
 
 
-def _start_with_probe_piece(dl, tmp_dest, piece):
-    """A fresh download starts its file with `piece`, a piece 0 its probe
-    brought whole and that passed its checksum; the first request then asks
-    for the rest."""
+def _start_with_probe_piece(dl, tmp_dest, probe_piece):
+    """A fresh download starts its file with the piece 0 its probe brought
+    whole and that passed its checksum (`probe_piece`, which holds it no
+    longer), if there is one; the first request then asks for the rest."""
+    piece = probe_piece.take()
+    if piece is None:
+        return
     with open(tmp_dest, "wb") as f:
         f.write(piece)
     dl["_verified_bytes"] = dl["downloaded_bytes"] = len(piece)

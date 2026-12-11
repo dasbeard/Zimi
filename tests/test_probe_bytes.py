@@ -406,6 +406,31 @@ def test_a_download_paused_in_its_probe_holds_at_most_one_piece(download_mirrors
     assert _finished_bytes(mirrors) == mirrors.body
 
 
+def test_once_a_download_has_started_its_file_it_holds_no_probe_piece(download_mirrors):
+    import tracemalloc
+
+    from download_mirrors_fixture import manage_post
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    for m in mirrors.mirrors:
+        m.chunk_delay = SLOW
+    tracemalloc.start()
+    try:
+        dl_id = _start(mirrors)
+        assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 3 * PIECE), "never ran"
+        manage_post("/manage/pause", id=dl_id)
+        held = _held_by_downloads(tracemalloc.take_snapshot())
+    finally:
+        tracemalloc.stop()
+    assert held < PIECE, f"{held} bytes held while it reads: the probe's piece is still held"
+    assert [r for m in mirrors.mirrors for r in m.requests if r != _PROBE] == [_FROM_PIECE_1]
+    for m in mirrors.mirrors:
+        m.chunk_delay = 0
+    manage_post("/manage/resume", id=dl_id)
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
 def test_a_piece_over_the_size_kept_is_neither_held_nor_reused(download_mirrors, monkeypatch):
     import tracemalloc
 
