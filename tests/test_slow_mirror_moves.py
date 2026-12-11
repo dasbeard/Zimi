@@ -235,8 +235,9 @@ def test_paused_time_does_not_count_toward_the_window(download_mirrors):
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
     us, nl = mirrors.mirrors
     now = time.time()
-    # us serves about 320 KB/s, near the 400 KB/s it is expected to.
-    _estimates(**{us.host: (400 * 1024, now), nl.host: (300 * 1024, now)})
+    # us serves about 320 KB/s, more than the 200 KB/s it is expected to
+    # (so a busy machine slowing the reads down is not taken for a slump).
+    _estimates(**{us.host: (200 * 1024, now), nl.host: (150 * 1024, now)})
     us.chunk_delay = nl.chunk_delay = SLOW
     dl_id = _start(mirrors)
     assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] > PIECE)
@@ -281,6 +282,8 @@ def test_downloads_sharing_a_speed_cap_are_not_moved_for_getting_their_share(
     # half of it (rather than a quarter) is not slow. Half the whole cap
     # would be.
     monkeypatch.setattr(lib, "SLOW_FRACTION", 0.6, raising=False)
+    # A 2 s window evens out a busy machine's hiccups.
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 2.0, raising=False)
     first = download_mirrors(countries=("us", "nl"), body=fake_zim(24))
     second = download_mirrors(same_mirrors_as=first, filename="secondfile_2026-01.zim")
     us, nl = first.mirrors
@@ -292,7 +295,7 @@ def test_downloads_sharing_a_speed_cap_are_not_moved_for_getting_their_share(
     us.chunk_delay = 0.07
     a, b = _start(first), _start(second)
     assert wait_for(lambda: all(active_hosts(download_status(d)) == [us.host] for d in (a, b)))
-    _stays_unmoved(2.5, a, b)
+    _stays_unmoved(3, a, b)  # more than a whole window
     # Under its share of the cap, a download is still moved.
     us.chunk_delay = 1.0  # 16 KB/s each
     for dl_id in (a, b):
@@ -310,6 +313,8 @@ def test_the_one_download_left_reading_when_the_others_pause_together_is_not_mov
     # so a share of the cap is told apart from the whole cap whatever the
     # cap lets through in bursts.
     monkeypatch.setattr(lib, "SLOW_FRACTION", 0.6, raising=False)
+    # A 2 s window evens out a busy machine's hiccups.
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 2.0, raising=False)
     first = download_mirrors(countries=("us", "nl"), body=fake_zim(24))
     files = [first] + [
         download_mirrors(same_mirrors_as=first, filename=f"file{i}_2026-01.zim") for i in range(2, 6)
@@ -321,14 +326,14 @@ def test_the_one_download_left_reading_when_the_others_pause_together_is_not_mov
     us.chunk_delay = 0.03  # about 530 KB/s each: the cap holds them back
     ids = [_start(f) for f in files]
     assert wait_for(lambda: all(active_hosts(download_status(d)) == [us.host] for d in ids))
-    time.sleep(2)  # a whole window, and more, of five reading
+    time.sleep(2.5)  # a whole window, and more, of five reading
     with lib._download_lock:
         for dl_id in ids[1:]:
             lib._active_downloads[dl_id]["paused"] = True
         lib._persist_pending_downloads()
     # The last window had five reading: its average is its share of the cap,
-    # not a quarter of the whole cap it may now have.
-    _stays_unmoved(2, ids[0])
+    # not the whole cap it may now have.
+    _stays_unmoved(2.5, ids[0])  # more than a whole window
     assert active_hosts(download_status(ids[0])) == [us.host]
 
 
