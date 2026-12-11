@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 import zimi.server as _srv
 from zimi import libfolders, nomadapi, outbound
+from zimi.library import AUTOMATIC_MOVE_REASONS as ACTIVITY_MOVE_REASONS
 from zimi.safety import join_inside, loggable
 
 log = logging.getLogger("zimi")
@@ -1908,9 +1909,9 @@ ACTIVITY_OUTCOMES = ("ok", "failed", "cancelled", "interrupted", "mirror_moved")
 # journal past the size that keeps it a cheap read.
 ACTIVITY_SUBJECT_MAX = 160
 ACTIVITY_DETAIL_MAX = 200
-# A mirror_moved record's "move": why Zimi moved the download, and the hosts
-# it moved between, as data the page puts in the reader's language.
-ACTIVITY_MOVE_REASONS = ("slow", "error", "bad_piece")
+# A mirror_moved record's "move": why Zimi moved the download (one of
+# ACTIVITY_MOVE_REASONS), and the hosts it moved between, as data the page
+# puts in the reader's language.
 ACTIVITY_HOST_MAX = 255
 # The name a request gets when it is authenticated as the primary admin — the
 # account with a password rather than a user record, so there is no username to

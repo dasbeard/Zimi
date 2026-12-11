@@ -2594,9 +2594,8 @@ def _change_mirror(dl_id, mirror, locked=None):
             if not dl.get("probing"):
                 dl["_move_to"] = mirror
                 _wake_read(dl)
-            elif dl.get("_fastest_probe"):
-                dl["_move_to"] = mirror  # its winner, after a pick meanwhile
-            elif dl.get("_slow_probe"):
+            elif dl.get("_fastest_probe") or dl.get("_slow_probe"):
+                # Fastest's own probe: its winner, after a pick meanwhile.
                 # The slow-mirror rule's probe tests only the unmeasured: once
                 # it ends, Fastest tests them all and moves to its winner.
                 dl["_move_to"] = mirror
@@ -4926,6 +4925,9 @@ SLOW_REPROBE_SECONDS = 600.0
 # A download mirror left for slowness is not moved back to for slowness for
 # this long (an error or a bad piece may still move the download there).
 SLOW_RETURN_SECONDS = 1800.0
+# Why Zimi moves a download to another download mirror on its own (the row's
+# "Moved from" notice and the download activity log say which).
+AUTOMATIC_MOVE_REASONS = ("slow", "error", "bad_piece")
 
 
 def _wait_while_paused(dl):
@@ -5165,7 +5167,7 @@ class _SlowWatch:
     def pause(self, seconds):
         self.paused += seconds
 
-    def read(self, nbytes, readers=1):
+    def read(self, nbytes, readers):
         """`nbytes` read, with `readers` HTTP downloads reading now, this one included."""
         self.total += nbytes
         self.readers = max(self.readers, readers)
@@ -5277,7 +5279,7 @@ def _left_as_slow(dl, url):
 
 def _note_move(dl, leaving, to, reason):
     """A mirror move Zimi made on its own, from `leaving` to `to`, for `reason`
-    ("slow", "error" or "bad_piece"): the row shows it, and the download
+    (one of AUTOMATIC_MOVE_REASONS): the row shows it, and the download
     activity log keeps it. Only a move between two download mirrors counts
     (not to or from the direct URL)."""
     mirrors = dl.get("mirrors", ())
