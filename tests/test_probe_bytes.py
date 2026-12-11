@@ -463,3 +463,21 @@ def test_a_piece_over_the_size_kept_is_neither_held_nor_reused(download_mirrors,
     (chosen,) = [m for m in mirrors.mirrors if m.host in active_hosts(row)]
     assert _real_requests(chosen) == [None], chosen.requests  # piece 0 fetched again, from byte 0
     assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_a_piece_offered_after_the_download_took_its_start_is_not_held():
+    # A probe that ends late (after the download has started its file) can
+    # still offer its piece: it is not held for the rest of the download.
+    from types import SimpleNamespace
+
+    from download_mirrors_fixture import fake_zim, make_meta4
+    from zimi import metalink
+
+    body = fake_zim()
+    mirror = SimpleNamespace(country="us", url="https://127.0.0.1:1/zim/late_2026-01.zim")
+    piece_0 = body[:PIECE]
+    probe_piece = lib._ProbePiece({}, metalink.read_download(make_meta4("late_2026-01.zim", body, [mirror]).decode()))
+    probe_piece.offer(mirror.url, bytearray(piece_0))
+    assert probe_piece.take() == piece_0  # what the download starts its file with
+    probe_piece.offer(mirror.url, bytearray(piece_0))  # the late one
+    assert probe_piece.take() is None, "a piece offered after the start is held"

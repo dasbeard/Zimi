@@ -5973,6 +5973,7 @@ def _download_thread(dl):
                 _save_pending_downloads()
             if probe_piece is not None and not dl.get("cancelled"):
                 _start_with_probe_piece(dl, tmp_dest, probe_piece)
+            probe_piece = None  # not held for the rest of the download
         success = False
         last_error = None
         # One dropped for a bad piece (before a restart too) is never asked
@@ -6217,11 +6218,15 @@ class _ProbePiece:
         self._lock = threading.Lock()
         self._url = None
         self._body = None
+        self._taken = False  # the download has started: nothing is held from then on
 
     def _wanted(self, url):
         """Whether a piece from `url` would be kept: the first that passes,
         or one from the download mirror the download will read from (picked
-        by hand) in place of another's."""
+        by hand) in place of another's; none once the download has taken
+        its start (a probe that ends late)."""
+        if self._taken:
+            return False
         prefer = self._dl.get("_hand_picked")
         return self._body is None or (url == prefer and self._url != prefer)
 
@@ -6238,8 +6243,10 @@ class _ProbePiece:
                 self._url, self._body = url, body
 
     def take(self):
-        """The piece held (None: none), which it then holds no longer."""
+        """The piece held (None: none), which it then holds no longer, and
+        never holds another."""
         with self._lock:
+            self._taken = True
             body, self._url, self._body = self._body, None, None
         return body
 
