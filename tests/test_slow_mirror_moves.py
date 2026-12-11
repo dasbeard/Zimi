@@ -327,10 +327,15 @@ def test_the_one_download_left_reading_when_the_others_pause_together_is_not_mov
     ids = [_start(f) for f in files]
     assert wait_for(lambda: all(active_hosts(download_status(d)) == [us.host] for d in ids))
     time.sleep(2.5)  # a whole window, and more, of five reading
-    with lib._download_lock:
-        for dl_id in ids[1:]:
-            lib._active_downloads[dl_id]["paused"] = True
-        lib._persist_pending_downloads()
+    # The other four paused together, through the route the page uses.
+    import threading
+
+    pausing = [threading.Thread(target=manage_post, args=("/manage/pause",), kwargs={"id": d}) for d in ids[1:]]
+    for t in pausing:
+        t.start()
+    for t in pausing:
+        t.join(timeout=10)
+    assert all(download_status(d)["paused"] for d in ids[1:])
     # The last window had five reading: its average is its share of the cap,
     # not the whole cap it may now have.
     _stays_unmoved(2.5, ids[0])  # more than a whole window
