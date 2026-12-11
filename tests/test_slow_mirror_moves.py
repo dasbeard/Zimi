@@ -613,6 +613,84 @@ def test_a_download_mirror_left_as_slow_is_not_moved_back_to_for_slowness_until_
     assert _finished_bytes(mirrors) == mirrors.body
 
 
+def test_a_download_mirror_left_as_slow_takes_the_slow_window_into_its_speed_estimate(download_mirrors, monkeypatch):
+    monkeypatch.setattr(lib, "SLOW_RETURN_SECONDS", 2.0, raising=False)  # 30 minutes, made 2 s
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 2.0, raising=False)  # evens out a busy machine
+    KB = 1024
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(40))
+    us, nl = mirrors.mirrors
+    now = time.time()
+    # us was measured at 160 KB/s, by its own probe and before; it now serves
+    # about 16 KB/s, and the 2-minute window is all there is of that (too
+    # short a stretch for a measurement of its own).
+    _estimates(**{us.host: (160 * KB, now), nl.host: (10 * MB, now)})
+    us.chunk_delay = 1.0
+    nl.chunk_delay = CRAWL  # about 80 KB/s, slow too beside its 10 MB/s
+    # (picked by hand, not locked: it starts there, ahead of nl's estimate)
+    dl_id = restart_with_partial(
+        mirrors, mirrors.body[:PIECE], mirror=us.url, probed=_probed(**{us.url: 160 * KB})
+    )
+    move = _moved(dl_id)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    # Blended in at half weight (one download reading): about halfway down
+    # from 160 KB/s toward the 8 to 24 KB/s the window measured.
+    estimate = mirrorrank.known_speed(us.url)
+    assert 80 * KB < estimate < 100 * KB, estimate / KB
+    left_at = time.monotonic()
+    # Once it may be moved back to, us (about 90 KB/s now) is not expected
+    # to be 1.5 times the 80 KB/s nl serves: the download stays.
+    while time.monotonic() < left_at + 6:
+        assert len(_moves()) == 1, _moves()
+        assert active_hosts(download_status(dl_id)) == [nl.host]
+        time.sleep(0.2)
+    us.chunk_delay = nl.chunk_delay = 0
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_a_restart_right_after_a_slow_move_does_not_bring_back_what_its_probe_said_of_the_mirror_left(
+    download_mirrors,
+):
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
+    us, nl = mirrors.mirrors
+    us.chunk_delay = CRAWL  # about 80 KB/s, far under what its probe found
+    nl.chunk_delay = SLOW
+    dl_id = restart_with_partial(
+        mirrors, mirrors.body[:PIECE], probed=_probed(**{us.url: 10 * MB, nl.url: 9 * MB})
+    )
+    move = _moved(dl_id)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    # What a restart now would go by.
+    with open(lib._pending_downloads_path()) as f:
+        (saved,) = json.load(f)["pending"]
+    assert us.url not in (saved.get("probed") or {}), saved.get("probed")
+    assert nl.url in (saved.get("probed") or {}), saved.get("probed")
+    nl.chunk_delay = 0
+    _finish(dl_id)
+
+
+def test_a_slow_window_left_counts_once_in_the_speed_estimate_even_when_its_stint_would_count(
+    download_mirrors, monkeypatch
+):
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 2.0, raising=False)
+    monkeypatch.setattr(lib, "STINT_MIN_SECONDS", 0.1)  # the stint on us measures too
+    KB = 1024
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
+    us, nl = mirrors.mirrors
+    now = time.time()
+    _estimates(**{us.host: (1 * MB, now), nl.host: (600 * KB, now)})
+    us.chunk_delay = CRAWL  # about 80 KB/s, under a quarter of its 1 MB/s
+    nl.chunk_delay = SLOW  # 320 KB/s: well within what nl is expected to do
+    dl_id = _start(mirrors)
+    move = _moved(dl_id)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    # One blend at half weight, about 550 KB/s; two would be about 300 KB/s.
+    estimate = mirrorrank.known_speed(us.url)
+    assert 480 * KB < estimate < 620 * KB, estimate / KB
+    nl.chunk_delay = 0
+    _finish(dl_id)
+
+
 # ── the setting, through /manage/download-schedule on a real server ──
 
 

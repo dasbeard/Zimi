@@ -2588,6 +2588,7 @@ def _change_mirror(dl_id, mirror, locked=None):
         # notice of the last one goes, and a slow move not yet made is off.
         dl["last_move"] = None
         dl.pop("_move_reason", None)
+        dl.pop("_slow_measured", None)
         if mirror == "fastest":
             # The fastest is Zimi's pick, not a hand pick: nothing to lock.
             # A probe already running is that test: no second one.
@@ -5101,24 +5102,47 @@ class _Stint:
         """Whether it has run long enough to measure and begin another."""
         return time.monotonic() - self.started >= STINT_MAX_SECONDS
 
-    def end(self):
+    def end(self, measure=True):
         """The stint is over; a long enough one blends into its download
-        mirror's speed estimate."""
-        from zimi import mirrorrank
-
+        mirror's speed estimate. `measure` False: what it measured (None
+        when it measures nothing) is returned for _record_stint instead."""
         with _stints_lock:
             if self.over:
-                return
+                return None
             self.over = True
             _open_stints.discard(self)
         _reading_now.discard(self.dl_id)
         took = time.monotonic() - self.started
         reading = took - self.capped
+        measured = None
         if not self.counts or reading < STINT_MIN_SECONDS or self.bytes < self.piece:
-            return
-        if self.capped > STINT_MAX_CAPPED * took:
-            return  # it measured the speed cap
-        mirrorrank.record(self.url, self.bytes / reading, mirrorrank.BLEND_WEIGHT / self.readers)
+            pass
+        elif self.capped > STINT_MAX_CAPPED * took:
+            pass  # it measured the speed cap
+        else:
+            measured = (self.url, self.bytes / reading, self.readers)
+        if not measure:
+            return measured
+        _record_stint(measured)
+        return None
+
+
+def _record_stint(measured):
+    """Blend what a stint measured, (url, bytes per second, the most HTTP
+    downloads reading at once), into its download mirror's speed estimate;
+    None: nothing."""
+    if measured:
+        url, bps, readers = measured
+        _record_speed(url, bps, readers)
+
+
+def _record_speed(url, bps, readers):
+    """A measurement of `url`'s download mirror taken while `readers` HTTP
+    downloads were reading at most: they share the bandwidth, so it counts
+    for less (its blend weight divided by them)."""
+    from zimi import mirrorrank
+
+    mirrorrank.record(url, bps, mirrorrank.BLEND_WEIGHT / max(1, readers))
 
 
 def save_measurements_now():
@@ -5269,12 +5293,17 @@ def _slow_move_to(dl, url, measured, probe):
 
 
 def _left_as_slow(dl, url):
-    """The download left `url`'s download mirror for slowness: what its own
-    probe measured of it no longer counts (the speed estimate, with the slow
-    measurement in it, ranks it), and the rule does not move back to it for
-    SLOW_RETURN_SECONDS."""
+    """The download left `url`'s download mirror for slowness: the slow
+    window's measured speed blends into its speed estimate, what its own
+    probe measured of it no longer counts (that estimate ranks it), and the
+    rule does not move back to it for SLOW_RETURN_SECONDS (in memory only:
+    a restart forgets that)."""
+    measured = dl.pop("_slow_measured", None)
+    if measured:
+        _record_speed(url, *measured)
     dl.get("_probed", {}).pop(url, None)
     dl.setdefault("_left_as_slow", {})[url] = time.monotonic() + SLOW_RETURN_SECONDS
+    _save_pending_downloads()  # a restart now must not bring the probe result back
 
 
 def _note_move(dl, leaving, to, reason):
@@ -5507,13 +5536,22 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                     if measured is not None:
                         probe = _slow_probe_due(dl)
                         if probe:
-                            stint.end()  # a probe meanwhile is not reading
+                            # A probe meanwhile is not reading. What the
+                            # stint measured counts only if the window does not.
+                            held = stint.end(measure=False)
                         move_to = _slow_move_to(dl, url, measured, probe)
                         with _download_lock:
                             # (a person's pick goes first; a Lock ticked meanwhile keeps it here)
-                            if move_to and not dl.get("_move_to") and not dl.get("mirror_locked"):
+                            slow_move = bool(move_to and not dl.get("_move_to") and not dl.get("mirror_locked"))
+                            if slow_move:
                                 dl["_move_to"] = move_to
                                 dl["_move_reason"] = "slow"
+                                # Measured into the speed estimate of the one it leaves.
+                                dl["_slow_measured"] = (measured, watch.most_readers())
+                        if slow_move:
+                            stint.counts = False  # (the window measures it)
+                        elif probe:
+                            _record_stint(held)
                         if dl.get("_move_to"):
                             break
                         watch.restart()  # it stays: a fresh window
