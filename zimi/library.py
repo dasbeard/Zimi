@@ -5929,8 +5929,10 @@ def _download_thread(dl):
         # order when there is nothing to probe); the direct URL (a redirector
         # to one of them) comes after every one of them, as the last resort.
         if dl.get("_metalink"):
+            # A fresh download keeps what its probe brought of piece 0.
+            pieces = None if os.path.exists(tmp_dest) else {}
             try:
-                dl["mirrors"] = _rank_download_mirrors(dl)
+                dl["mirrors"] = _rank_download_mirrors(dl, pieces=pieces)
             except Exception as e:
                 # The probe only picks where to start. Whatever goes wrong in
                 # it, the download goes ahead in Kiwix's order: it must never
@@ -5946,6 +5948,8 @@ def _download_thread(dl):
                 # lock, and a restart must not bring it back.
                 _clear_hand_pick(dl)
                 _save_pending_downloads()
+            if pieces and not dl.get("cancelled"):
+                _start_with_probe_piece(dl, tmp_dest, mirrors, pieces)
         success = False
         last_error = None
         queue = list(mirrors)
@@ -6118,11 +6122,12 @@ def _download_thread(dl):
                 pass
 
 
-def _rank_download_mirrors(dl, asked=False):
+def _rank_download_mirrors(dl, asked=False, pieces=None):
     """The download's mirrors in the order to try them, by speed estimate and
     the probe.
     `asked`: a person chose "Fastest (test again)", which probes however
-    little is left to fetch.
+    little is left to fetch. `pieces` (a dict): gets the bytes of each whole
+    piece the probe brought, by download mirror (see mirrorrank.rank).
 
     A paused download is probed once it is resumed; a probe that Pause cut
     short measured too little to go on, so Resume probes again.
@@ -6159,6 +6164,7 @@ def _rank_download_mirrors(dl, asked=False):
                 stop=stop,
                 asked=asked,
                 probed=probed,
+                pieces=pieces,
             )
         finally:
             dl["probing"] = False
@@ -6166,6 +6172,25 @@ def _rank_download_mirrors(dl, asked=False):
             _save_pending_downloads()  # a restart goes by them too
         if dl.get("cancelled") or not stopped:
             return ranked + [u for u in dl["mirrors"] if u in dropped]
+
+
+def _start_with_probe_piece(dl, tmp_dest, mirrors, pieces):
+    """A fresh download starts its file with a piece 0 its probe brought
+    whole, from the first of `mirrors` (the one it will read from) that has
+    one passing piece 0's checksum, else from any other that does; the
+    first request then asks for the rest. `pieces` is emptied either way."""
+    metalink = _piece_checksums(dl)
+    order = [u for u in mirrors if u in pieces] + [u for u in pieces if u not in mirrors]
+    piece = None
+    if metalink:
+        want = metalink.piece_hashes[0].lower()
+        piece = next((pieces[u] for u in order if hashlib.sha1(pieces[u]).hexdigest() == want), None)
+    pieces.clear()  # (each is a piece's worth of memory)
+    if piece is None:
+        return
+    with open(tmp_dest, "wb") as f:
+        f.write(piece)
+    dl["_verified_bytes"] = dl["downloaded_bytes"] = len(piece)
 
 
 def _fetch_mirrors(meta4_url):

@@ -148,8 +148,9 @@ def test_fastest_never_goes_back_to_a_dropped_mirror(download_mirrors, monkeypat
     row = _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
     assert [r["state"] for r in row["mirrors"] if r["host"] == us.host] == ["dropped"]
-    # Probed once, asked once, and never again.
-    assert us.requests == [_PROBE, None], us.requests
+    # Probed once, asked once (from piece 1: the probe's piece 0 starts the
+    # file), and never again.
+    assert us.requests == [_PROBE, f"bytes={PIECE}-"], us.requests
 
 
 def test_a_change_while_paused_is_shown_at_once_and_moves_on_resume(download_mirrors):
