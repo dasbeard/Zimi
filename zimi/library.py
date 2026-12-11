@@ -5930,8 +5930,11 @@ def _download_thread(dl):
         # to one of them) comes after every one of them, as the last resort.
         if dl.get("_metalink"):
             # A fresh download keeps what its probe brought of piece 0, when
-            # its .meta4 has the checksum to check it by.
-            probe_piece = None if os.path.exists(tmp_dest) or not metalink else _ProbePiece(dl, metalink)
+            # its .meta4 has the checksum to check it by and the piece is
+            # small enough to hold in memory.
+            probe_piece = None
+            if metalink and metalink.piece_length <= PROBE_PIECE_MAX_BYTES and not os.path.exists(tmp_dest):
+                probe_piece = _ProbePiece(dl, metalink)
             try:
                 dl["mirrors"] = _rank_download_mirrors(dl, probe_piece=probe_piece)
             except Exception as e:
@@ -6174,6 +6177,12 @@ def _rank_download_mirrors(dl, asked=False, probe_piece=None):
             _save_pending_downloads()  # a restart goes by them too
         if dl.get("cancelled") or not stopped:
             return ranked + [u for u in dl["mirrors"] if u in dropped]
+
+
+# The largest piece a download's starting probe keeps (see _ProbePiece): a
+# .meta4 may name any piece size, and each probe holds its piece in memory
+# until it is checked. Above it, the probe keeps no bytes.
+PROBE_PIECE_MAX_BYTES = 16 * 1024 * 1024
 
 
 class _ProbePiece:

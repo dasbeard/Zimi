@@ -404,3 +404,28 @@ def test_a_download_paused_in_its_probe_holds_at_most_one_piece(download_mirrors
     manage_post("/manage/resume", id=dl_id)
     _finish(dl_id)
     assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_a_piece_over_the_size_kept_is_neither_held_nor_reused(download_mirrors, monkeypatch):
+    import tracemalloc
+
+    monkeypatch.setattr(lib, "PROBE_PIECE_MAX_BYTES", PIECE - 1, raising=False)
+    mirrors = download_mirrors(countries=("us", "nl", "fr"))
+    tracemalloc.start()
+    try:
+        dl_id = _held_in_its_probe(mirrors)
+        brought = mirrors.mirrors[:2]  # each brings piece 0 whole; the last stays silent
+        for m in brought:
+            m.stall_after = None
+        assert wait_for(lambda: all(m.sent == PIECE for m in brought)), "piece 0 never came"
+        assert download_status(dl_id)["probing"], "the probe ended"
+        held = _held_by_downloads(tracemalloc.take_snapshot())
+    finally:
+        tracemalloc.stop()
+    assert held < PIECE, f"{held} bytes held during the probe: a piece over the size kept"
+    for m in mirrors.mirrors:
+        m.stall_after = None
+    row = _finish(dl_id)
+    (chosen,) = [m for m in mirrors.mirrors if m.host in active_hosts(row)]
+    assert _real_requests(chosen) == [None], chosen.requests  # piece 0 fetched again, from byte 0
+    assert _finished_bytes(mirrors) == mirrors.body
