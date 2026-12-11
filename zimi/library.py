@@ -5284,8 +5284,9 @@ def _note_move(dl, leaving, to, reason):
     if leaving not in mirrors or to not in mirrors:
         return
     from_host, to_host = urlparse(leaving).netloc, urlparse(to).netloc
-    dl["last_move"] = {"from_host": from_host, "to_host": to_host, "reason": reason, "at": time.time()}
-    _record_download_activity(dl, "mirror_moved", f"{reason}: {from_host} -> {to_host}")
+    move = {"from_host": from_host, "to_host": to_host, "reason": reason}
+    dl["last_move"] = {**move, "at": time.time()}
+    _record_download_activity(dl, "mirror_moved", f"{reason}: {from_host} -> {to_host}", move)
 
 
 def _cut_for_a_move(tmp_dest, check):
@@ -5594,13 +5595,16 @@ def download_subject(dl):
     return named.get("title") or named.get("name") or filename
 
 
-def _record_download_activity(dl, outcome, detail=""):
+def _record_download_activity(dl, outcome, detail="", move=None):
     """File a finished transfer in the activity journal, under whoever asked.
 
     A download with no actor on it is one the SERVER started: the auto-updater,
     the nightly scheduler, or a resume after a restart (the pending-downloads
     snapshot deliberately keeps only what it takes to restart a transfer, so a
     resumed one is genuinely the server's doing).
+
+    `move`: a mirror move Zimi made on its own ({"reason", "from_host",
+    "to_host"}); it moved no file, so no size goes with it.
     """
     tag = dl.get("_activity") or {}
     try:
@@ -5612,7 +5616,8 @@ def _record_download_activity(dl, outcome, detail=""):
             outcome=outcome,
             detail=detail,
             actor=tag.get("actor"),
-            size_bytes=dl.get("total_bytes") or dl.get("size_bytes"),
+            size_bytes=None if move else dl.get("total_bytes") or dl.get("size_bytes"),
+            move=move,
         )
     except Exception as e:
         log.debug("Could not journal activity for %s: %s", dl.get("filename"), e)

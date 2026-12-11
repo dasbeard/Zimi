@@ -17,6 +17,7 @@
   "act_filter_clear": "Показать всё",
   "act_filter_types": "Тип",
   "act_filter_who": "Кто",
+  "act_moved_between": "С {from} на {to} ({reason})",
   "act_n_bookmarks": "Закладок: {n}",
   "act_n_sections": "Разделов: {n}",
   "act_out_cancelled": "Отменено",

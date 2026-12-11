@@ -17,6 +17,7 @@
   "act_filter_clear": "הצג הכול",
   "act_filter_types": "סוג",
   "act_filter_who": "מי",
+  "act_moved_between": "מ־{from} אל {to} ({reason})",
   "act_n_bookmarks": "{n} סימניות",
   "act_n_sections": "{n} מקטעים",
   "act_out_cancelled": "בוטל",

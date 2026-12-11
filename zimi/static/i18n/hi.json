@@ -17,6 +17,7 @@
   "act_filter_clear": "सब कुछ दिखाएँ",
   "act_filter_types": "प्रकार",
   "act_filter_who": "किसने",
+  "act_moved_between": "{from} से {to} पर ({reason})",
   "act_n_bookmarks": "{n} बुकमार्क",
   "act_n_sections": "{n} अनुभाग",
   "act_out_cancelled": "रद्द",

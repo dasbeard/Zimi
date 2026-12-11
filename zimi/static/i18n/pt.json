@@ -17,6 +17,7 @@
   "act_filter_clear": "Mostrar tudo",
   "act_filter_types": "Tipo",
   "act_filter_who": "Quem",
+  "act_moved_between": "De {from} para {to} ({reason})",
   "act_n_bookmarks": "{n} favoritos",
   "act_n_sections": "{n} seções",
   "act_out_cancelled": "Cancelado",

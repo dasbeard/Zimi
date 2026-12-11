@@ -1908,6 +1908,10 @@ ACTIVITY_OUTCOMES = ("ok", "failed", "cancelled", "interrupted", "mirror_moved")
 # journal past the size that keeps it a cheap read.
 ACTIVITY_SUBJECT_MAX = 160
 ACTIVITY_DETAIL_MAX = 200
+# A mirror_moved record's "move": why Zimi moved the download, and the hosts
+# it moved between, as data the page puts in the reader's language.
+ACTIVITY_MOVE_REASONS = ("slow", "error", "bad_piece")
+ACTIVITY_HOST_MAX = 255
 # The name a request gets when it is authenticated as the primary admin — the
 # account with a password rather than a user record, so there is no username to
 # borrow. Secondary admins and ordinary users keep their own names.
@@ -2057,6 +2061,7 @@ def _activity_record(
     size_bytes=None,
     count=None,
     ts=None,
+    move=None,
 ):
     """One journal record. Every field is already visible to the admin who is
     reading it — subjects are library names and titles, never server paths.
@@ -2067,7 +2072,9 @@ def _activity_record(
     written here would be the one line of the UI that cannot be translated.
     ``bytes`` and ``count`` travel as numbers for the same reason — the client
     formats them in the reader's locale. What ``count`` counts is fixed per
-    type: bookmarks for an export, restored sections for a restore.
+    type: bookmarks for an export, restored sections for a restore. ``move``
+    ({"reason", "from_host", "to_host"}) travels as data too, on a
+    mirror_moved record.
     """
     record = {
         "ts": round(float(ts if ts is not None else time.time()), 3),
@@ -2081,6 +2088,11 @@ def _activity_record(
         record["bytes"] = int(size_bytes)
     if isinstance(count, int) and count > 0:
         record["count"] = count
+    if isinstance(move, dict) and move.get("reason") in ACTIVITY_MOVE_REASONS:
+        record["move"] = {
+            "reason": move["reason"],
+            **{k: str(move.get(k) or "")[:ACTIVITY_HOST_MAX] for k in ("from_host", "to_host")},
+        }
     return record
 
 
@@ -2092,6 +2104,7 @@ def record_activity(
     actor=None,
     size_bytes=None,
     count=None,
+    move=None,
 ):
     """Append one line to the activity journal. Never raises.
 
@@ -2108,6 +2121,7 @@ def record_activity(
             actor=actor,
             size_bytes=size_bytes,
             count=count,
+            move=move,
         )
         with _activity_lock:
             records = _activity_load()

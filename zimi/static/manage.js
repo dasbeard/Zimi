@@ -2232,11 +2232,22 @@ function _actRowHtml(r) {
   // (a move to another download mirror is news, not a failure)
   var bad = r.outcome !== 'ok' && r.outcome !== 'mirror_moved';
   var meta = ['<span class="act-verb' + (bad ? ' bad' : '') + '">' + esc(_actVerb(r)) + '</span>'];
-  if (r.bytes) meta.push('<span>' + fmtBytes(r.bytes) + '</span>');
+  // (a mirror move transfers no file: no size)
+  if (r.bytes && r.outcome !== 'mirror_moved') meta.push('<span>' + fmtBytes(r.bytes) + '</span>');
   if (r.count && _ACT_COUNT_LABEL[r.type]) {
     meta.push('<span>' + esc(t(_ACT_COUNT_LABEL[r.type], {n: r.count})) + '</span>');
   }
-  if (r.detail) meta.push('<span class="act-detail">' + esc(r.detail) + '</span>');
+  var moveWhy = r.outcome === 'mirror_moved' && r.move && _DL_MOVE_REASONS[r.move.reason];
+  if (moveWhy) {
+    // Where it moved, in the reader's language (an older record has only its detail).
+    meta.push('<span class="act-detail">' + tHtml('act_moved_between', {
+      from: '<bdi>' + esc(r.move.from_host) + '</bdi>',
+      to: '<bdi>' + esc(r.move.to_host) + '</bdi>',
+      reason: tH(moveWhy)
+    }) + '</span>');
+  } else if (r.detail) {
+    meta.push('<span class="act-detail">' + esc(r.detail) + '</span>');
+  }
 
   var actorKey = _actActorKey(r);
   var actorTitle = _actActorTitle(actorKey);

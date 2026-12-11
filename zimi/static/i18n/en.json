@@ -17,6 +17,7 @@
   "act_filter_clear": "Show everything",
   "act_filter_types": "Type",
   "act_filter_who": "Who",
+  "act_moved_between": "From {from} to {to} ({reason})",
   "act_n_bookmarks": "{n} bookmarks",
   "act_n_sections": "{n} sections",
   "act_out_cancelled": "Cancelled",

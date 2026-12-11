@@ -17,6 +17,7 @@
   "act_filter_clear": "عرض كل شيء",
   "act_filter_types": "النوع",
   "act_filter_who": "بواسطة",
+  "act_moved_between": "من {from} إلى {to} ({reason})",
   "act_n_bookmarks": "{n} إشارة مرجعية",
   "act_n_sections": "{n} قسم",
   "act_out_cancelled": "أُلغي",

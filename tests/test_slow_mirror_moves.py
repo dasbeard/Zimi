@@ -171,6 +171,10 @@ def test_each_move_zimi_makes_on_its_own_is_shown_on_the_row_and_logged_once(dow
     moves = _moves()
     assert len(moves) == 1, moves
     assert moves[0]["type"] == "download"
+    # The reason and the hosts as data, for the page to put in words of the
+    # reader's language; and no size: a move transfers no file.
+    assert moves[0].get("move") == {"reason": reason, "from_host": us.host, "to_host": nl.host}, moves[0]
+    assert "bytes" not in moves[0], moves[0]
     assert moves[0]["detail"] == f"{reason}: {us.host} -> {nl.host}", moves[0]
 
 

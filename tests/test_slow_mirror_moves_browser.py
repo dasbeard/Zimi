@@ -134,7 +134,7 @@ def test_the_row_and_the_activity_log_say_when_zimi_moved_a_download(served):
             assert _shows(verb, 10000), "the activity log does not say it moved"
             assert verb.inner_text() == "Download · Moved to another download mirror", verb.inner_text()
             assert "bad" not in (verb.get_attribute("class") or ""), "a move shown as a failure"
-            assert pg.locator("#manage-history .act-detail", has_text=f"slow: {us.host} -> {nl.host}").count() == 1
+            assert pg.locator("#manage-history .act-detail", has_text=f"From {us.host} to {nl.host} (slow)").count() == 1
             _no_sideways_scroll(pg)
             assert not errors, errors
         finally:
@@ -184,6 +184,59 @@ def test_the_setting_is_a_switch_beside_the_speed_cap_and_saves(served):
             pg.reload()
             pg.locator("#ms-dl-schedule #ms-dl-move-slow").wait_for(state="attached", timeout=15000)
             assert not pg.locator("#ms-dl-move-slow").is_checked(), "the setting did not stay off"
+            assert not errors, errors
+        finally:
+            br.close()
+
+
+@pytest.mark.parametrize(
+    "lang, said",
+    [
+        ("en", "From {a} to {b} (slow)"),
+        ("he", "מ־{a} אל {b} (איטית)"),
+    ],
+)
+def test_the_activity_log_says_where_a_move_went_in_the_readers_language_and_shows_no_size(served, lang, said):
+    from playwright.sync_api import sync_playwright
+
+    from zimi import manage
+
+    base, _ = served
+    a, b = "mirror.example.org", "ftp.example.net:8443"
+    # One move as Zimi now logs it (the reason and the hosts as data), and
+    # one as it did before (only its detail): neither moved a file, so
+    # neither shows a size.
+    manage.record_activity("download", "Older", outcome="mirror_moved", detail=f"error: {b} -> {a}", size_bytes=7 * MB)
+    manage.record_activity(
+        "download",
+        "Newer",
+        outcome="mirror_moved",
+        detail=f"slow: {a} -> {b}",
+        size_bytes=7 * MB,
+        move={"reason": "slow", "from_host": a, "to_host": b},
+    )
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        try:
+            pg = br.new_context(viewport=PHONE, locale=lang, service_workers="block").new_page()
+            errors = []
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            pg.goto(base + "/?manage")  # in the browser's language
+            pg.locator('.manage-tab[data-tab="history"]').click()
+            newer = pg.locator("#manage-history .act-row", has_text="Newer")
+            assert _shows(newer, 15000), "the move is not in the activity log"
+            detail = newer.locator(".act-detail")
+            assert detail.inner_text() == said.format(a=a, b=b), detail.inner_text()
+            assert [h.inner_text() for h in detail.locator("bdi").all()] == [a, b], detail.inner_html()
+            # The verb and the detail: no size.
+            assert newer.locator(".ci-meta > span").count() == 2, newer.locator(".ci-meta").inner_html()
+            older = pg.locator("#manage-history .act-row", has_text="Older")
+            assert older.locator(".act-detail").inner_text() == f"error: {b} -> {a}"
+            assert older.locator(".ci-meta > span").count() == 2, older.locator(".ci-meta").inner_html()
+            for row in (newer, older):
+                box = row.bounding_box()
+                assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE["width"], box
+            _no_sideways_scroll(pg)
             assert not errors, errors
         finally:
             br.close()

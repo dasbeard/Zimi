@@ -17,6 +17,7 @@
   "act_filter_clear": "显示全部",
   "act_filter_types": "类型",
   "act_filter_who": "操作者",
+  "act_moved_between": "从 {from} 到 {to}（{reason}）",
   "act_n_bookmarks": "{n} 个书签",
   "act_n_sections": "{n} 个部分",
   "act_out_cancelled": "已取消",

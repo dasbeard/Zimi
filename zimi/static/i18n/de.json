@@ -17,6 +17,7 @@
   "act_filter_clear": "Alles anzeigen",
   "act_filter_types": "Art",
   "act_filter_who": "Wer",
+  "act_moved_between": "Von {from} zu {to} ({reason})",
   "act_n_bookmarks": "{n} Lesezeichen",
   "act_n_sections": "{n} Bereiche",
   "act_out_cancelled": "Abgebrochen",
