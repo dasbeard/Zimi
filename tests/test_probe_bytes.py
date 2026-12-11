@@ -481,3 +481,35 @@ def test_a_piece_offered_after_the_download_took_its_start_is_not_held():
     assert probe_piece.take() == piece_0  # what the download starts its file with
     probe_piece.offer(mirror.url, bytearray(piece_0))  # the late one
     assert probe_piece.take() is None, "a piece offered after the start is held"
+
+
+def test_once_a_probe_piece_is_kept_the_other_probes_stop_collecting_theirs(download_mirrors):
+    # Six download mirrors are probed at once; one sends piece 0 whole first
+    # and it is kept. The other five then send most of their piece 0 (and are
+    # still timed by it), but none of it is collected. Held: the kept piece,
+    # so under 2 pieces; collecting would hold about 1 + 5 x 3/4 = 4.75.
+    import tracemalloc
+
+    mirrors = download_mirrors(countries=("us", "nl", "fr", "de", "it", "es"))
+    first, *rest = mirrors.mirrors
+    peak = 0
+    tracemalloc.start()
+    try:
+        dl_id = _held_in_its_probe(mirrors)
+        first.stall_after = None
+        assert wait_for(lambda: _held_by_downloads(tracemalloc.take_snapshot()) >= PIECE), "no piece kept"
+        for m in rest:
+            m.stall_after = 3 * PIECE // 4
+        assert wait_for(lambda: all(m.sent == 3 * PIECE // 4 for m in rest)), "the others never sent"
+        for _ in range(10):  # what they sent is read meanwhile
+            peak = max(peak, _held_by_downloads(tracemalloc.take_snapshot()))
+            wait_for(lambda: False, timeout=0.05)
+        assert download_status(dl_id)["probing"], "the probe ended"
+    finally:
+        tracemalloc.stop()
+    assert peak < 2 * PIECE, f"{peak} bytes held during the probe: the other probes collected theirs"
+    for m in mirrors.mirrors:
+        m.stall_after = None
+    row = _finish(dl_id)
+    assert active_hosts(row) == [first.host], "the speed estimates changed"
+    assert _finished_bytes(mirrors) == mirrors.body

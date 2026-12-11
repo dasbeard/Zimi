@@ -6191,6 +6191,7 @@ def _rank_download_mirrors(dl, asked=False, probe_piece=None):
                 asked=asked,
                 probed=probed,
                 keep_piece=None if probe_piece is None else probe_piece.offer,
+                wants_piece=None if probe_piece is None else probe_piece.wants,
             )
         finally:
             dl["probing"] = False
@@ -6229,6 +6230,12 @@ class _ProbePiece:
             return False
         prefer = self._dl.get("_hand_picked")
         return self._body is None or (url == prefer and self._url != prefer)
+
+    def wants(self, url):
+        """Whether a piece from `url` would still be kept; a probe
+        it says no to stops collecting its bytes (mirrorrank.rank's wants_piece)."""
+        with self._lock:
+            return self._wanted(url)
 
     def offer(self, url, body):
         """A probe brought `body` whole from `url` (mirrorrank.rank's

@@ -287,7 +287,7 @@ def record(url, bps, weight=BLEND_WEIGHT):
 # ── ranking ──
 
 
-def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None, keep_piece=None):
+def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None, keep_piece=None, wants_piece=None):
     """`urls` (download mirrors in Kiwix's order), fastest first.
 
     The ranking is by speed estimate. Only the download mirrors with no
@@ -307,7 +307,9 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
     and loses the one of each it probed but could not time.
     `keep_piece(url, body)`: offered the bytes of each probe that brought
     the whole `probe_bytes` while the probe ran, as it arrives (for the
-    download to check, and keep or drop at once).
+    download to check, and keep or drop at once). `wants_piece(url)`:
+    whether a piece from `url` would still be kept; once it says no, that
+    probe stops collecting its bytes (it still counts them, to time it).
     """
     from zimi import p2p
 
@@ -325,7 +327,7 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
     )
     first = []  # what a person asked to test goes by this probe, not older ones
     if probe:
-        found = _probe_all(unknown, probe_bytes, stop, keep_piece)
+        found = _probe_all(unknown, probe_bytes, stop, keep_piece, wants_piece)
         if not stop():  # a probe Pause cut short measured too little to keep
             for url, bps in found.items():
                 # Probed at once, they shared the line: each counts for less.
@@ -348,7 +350,7 @@ def rank(urls, probe_bytes, bytes_left=None, stop=None, asked=False, probed=None
 class _ProbeRun:
     """What every probe of one run shares: when it ends, and what it found."""
 
-    def __init__(self, urls, stop, keep=None):
+    def __init__(self, urls, stop, keep=None, wants=None):
         self.deadline = time.monotonic() + PROBE_CAP_SECONDS
         self.stop = stop
         self.received = {url: 0 for url in urls}  # bytes so far, per mirror
@@ -356,12 +358,14 @@ class _ProbeRun:
         self.failed = set()
         self.over = False  # the run has ended: its probes stop reading
         self.keep = keep  # offered each whole piece: keep_piece(url, body)
+        self.wants = wants  # whether a piece from a url would still be kept
 
 
-def _probe_all(urls, probe_bytes, stop, keep_piece=None):
+def _probe_all(urls, probe_bytes, stop, keep_piece=None, wants_piece=None):
     """{url: bytes per second} for each mirror the probe could time, by the
     cap or by `stop()`, whichever comes first. `keep_piece(url, body)`, when
-    given, is offered each whole piece as it arrives, until then.
+    given, is offered each whole piece as it arrives, until then, by the
+    probes `wants_piece(url)` (when given) has not turned down.
 
     A probe still receiving when the time is up is timed by what it received
     so far: on a link too slow for every mirror to send a whole piece within
@@ -369,7 +373,7 @@ def _probe_all(urls, probe_bytes, stop, keep_piece=None):
     failed, or whose mirror ended the reply early, is not timed.
     """
     started = time.monotonic()
-    run = _ProbeRun(urls, stop, keep=keep_piece)
+    run = _ProbeRun(urls, stop, keep=keep_piece, wants=wants_piece)
     threads = [
         threading.Thread(target=_probe, args=(u, probe_bytes, run), daemon=True)
         for u in urls
@@ -398,7 +402,8 @@ def _probe(url, nbytes, run):
     url in `run.failed` when the request failed or the mirror ended the reply
     early. Stops reading at the deadline or when `run.stop()` turns true.
     With `run.keep`, a whole piece's bytes are offered to it, before the
-    run ends; the probe holds them no longer.
+    run ends; the probe holds them no longer. Once `run.wants(url)` says no
+    (a piece is already kept), it stops collecting them.
     """
     from zimi import library
     from zimi import server as srv
@@ -422,6 +427,8 @@ def _probe(url, nbytes, run):
                     run.failed.add(url)  # the reply ended short of the piece
                     return
                 run.received[url] += len(chunk)
+                if body is not None and run.wants is not None and not run.wants(url):
+                    body = None  # a piece is kept already: only counted from here
                 if body is not None:
                     body += chunk
     except TimeoutError:
