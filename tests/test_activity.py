@@ -127,6 +127,17 @@ def test_unknown_outcome_falls_back_to_ok():
     assert manage.record_activity("delete", "x", outcome="weird")["outcome"] == "ok"
 
 
+
+def test_a_mirror_move_keeps_its_reason_and_hosts_as_data_and_only_a_known_reason():
+    manage.record_activity(
+        "download", "x", outcome="mirror_moved", move={"reason": "slow", "from_host": "a.example", "to_host": "h" * 300}
+    )
+    manage.record_activity("download", "y", outcome="mirror_moved", move={"reason": "<b>bored</b>", "from_host": "a"})
+    manage._activity = None  # read back from disk
+    unknown, known = _records()
+    assert known["move"] == {"reason": "slow", "from_host": "a.example", "to_host": "h" * 255}
+    assert "move" not in unknown
+
 # ── the actor ───────────────────────────────────────────────────────────────
 
 

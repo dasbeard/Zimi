@@ -215,6 +215,9 @@ def test_the_activity_log_says_where_a_move_went_in_the_readers_language_and_sho
         size_bytes=7 * MB,
         move={"reason": "slow", "from_host": a, "to_host": b},
     )
+    # A host is shown as text, never read as markup.
+    odd = "<i>odd</i>.example"
+    manage.record_activity("download", "Odd", outcome="mirror_moved", move={"reason": "error", "from_host": odd, "to_host": a})
     with sync_playwright() as pw:
         br = pw.chromium.launch()
         try:
@@ -233,6 +236,8 @@ def test_the_activity_log_says_where_a_move_went_in_the_readers_language_and_sho
             older = pg.locator("#manage-history .act-row", has_text="Older")
             assert older.locator(".act-detail").inner_text() == f"error: {b} -> {a}"
             assert older.locator(".ci-meta > span").count() == 2, older.locator(".ci-meta").inner_html()
+            shown = pg.locator("#manage-history .act-row", has_text="Odd").locator(".act-detail bdi").first
+            assert shown.inner_text() == odd, shown.inner_html()
             for row in (newer, older):
                 box = row.bounding_box()
                 assert box["x"] >= 0 and box["x"] + box["width"] <= PHONE["width"], box

@@ -337,6 +337,28 @@ def test_the_one_download_left_reading_when_the_others_pause_together_is_not_mov
     assert active_hosts(download_status(ids[0])) == [us.host]
 
 
+def test_once_the_others_stop_reading_a_download_is_expected_to_do_the_whole_cap_again(
+    download_mirrors, speed_cap, monkeypatch
+):
+    monkeypatch.setattr(lib, "SLOW_FRACTION", 0.6, raising=False)
+    first = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
+    second = download_mirrors(same_mirrors_as=first, filename="secondfile_2026-01.zim")
+    us, nl = first.mirrors
+    now = time.time()
+    _estimates(**{us.host: (10 * MB, now), nl.host: (600 * 1024, now)})
+    speed_cap(400)
+    us.chunk_delay = 0.03  # about 530 KB/s each: the cap holds them back
+    a, b = _start(first), _start(second)
+    assert wait_for(lambda: all(active_hosts(download_status(d)) == [us.host] for d in (a, b)))
+    time.sleep(1.5)  # a whole window of two reading
+    manage_post("/manage/pause", id=b)
+    time.sleep(1.5)  # and a whole window of a alone
+    # 160 KB/s: well over 60% of half the cap, well under 60% of all of it.
+    us.chunk_delay = 0.1
+    move = _moved(a, timeout=15)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+
+
 
 def test_a_locked_download_mirror_is_never_left_for_slowness_only_for_an_error(download_mirrors):
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
