@@ -696,6 +696,61 @@ def test_a_slow_window_left_counts_once_in_the_speed_estimate_even_when_its_stin
     _finish(dl_id)
 
 
+def test_a_slow_window_left_with_no_probe_counts_once_in_the_speed_estimate_even_when_its_stint_would_count(
+    download_mirrors, monkeypatch
+):
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 2.0, raising=False)
+    monkeypatch.setattr(lib, "STINT_MIN_SECONDS", 0.1)  # the stints on us measure too
+    KB = 1024
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(64))
+    us, nl = mirrors.mirrors
+    now = time.time()
+    # nl is not meaningfully faster at first: the first slow window probes
+    # and stays (its stint measures us once), and none probes again for a while.
+    _estimates(**{us.host: (1 * MB, now), nl.host: (100 * KB, now)})
+    us.chunk_delay = CRAWL  # about 80 KB/s, under a quarter of its 1 MB/s
+    nl.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: (mirrorrank.known_speed(us.url) or MB) < MB, timeout=20), "us was never measured"
+    stayed = mirrorrank.known_speed(us.url)
+    assert 480 * KB < stayed < 620 * KB, stayed / KB
+    # nl turns out fast: the next slow window moves, with no probe.
+    mirrorrank.record(nl.url, 10 * MB, weight=1.0)
+    move = _moved(dl_id)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    # The window, once more at half weight: about 320 KB/s; its stint as
+    # well would make it about 200 KB/s.
+    estimate = mirrorrank.known_speed(us.url)
+    assert 260 * KB < estimate < 400 * KB, estimate / KB
+    nl.chunk_delay = 0
+    _finish(dl_id)
+
+
+def test_a_slow_window_counts_for_less_in_the_speed_estimate_while_other_downloads_read(
+    download_mirrors, monkeypatch
+):
+    monkeypatch.setattr(lib, "SLOW_WINDOW_SECONDS", 2.0, raising=False)
+    KB = 1024
+    first = download_mirrors(countries=("us", "nl"), body=fake_zim(32))
+    second = download_mirrors(same_mirrors_as=first, filename="secondfile_2026-01.zim")
+    us, nl = first.mirrors
+    now = time.time()
+    _estimates(**{us.host: (1 * MB, now), nl.host: (600 * KB, now)})
+    us.chunk_delay = CRAWL  # about 80 KB/s each, under a quarter of 1 MB/s
+    nl.chunk_delay = SLOW
+    a, b = _start(first), _start(second)
+    for dl_id in (a, b):
+        move = _moved(dl_id)
+        assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    # Two windows, each read with two downloads reading: a quarter weight
+    # each, about 600 KB/s; at half weight it would be about 300 KB/s.
+    estimate = mirrorrank.known_speed(us.url)
+    assert 500 * KB < estimate < 720 * KB, estimate / KB
+    nl.chunk_delay = 0
+    _finish(a)
+    _finish(b)
+
+
 # ── the setting, through /manage/download-schedule on a real server ──
 
 

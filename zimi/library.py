@@ -2588,7 +2588,6 @@ def _change_mirror(dl_id, mirror, locked=None):
         # notice of the last one goes, and a slow move not yet made is off.
         dl["last_move"] = None
         dl.pop("_move_reason", None)
-        dl.pop("_slow_measured", None)
         if mirror == "fastest":
             # The fastest is Zimi's pick, not a hand pick: nothing to lock.
             # A probe already running is that test: no second one.
@@ -5143,7 +5142,7 @@ def _record_speed(url, bps, readers):
     for less (its blend weight divided by them)."""
     from zimi import mirrorrank
 
-    mirrorrank.record(url, bps, mirrorrank.BLEND_WEIGHT / max(1, readers))
+    mirrorrank.record(url, bps, mirrorrank.BLEND_WEIGHT / readers)
 
 
 def save_measurements_now():
