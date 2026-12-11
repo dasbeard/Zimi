@@ -2237,7 +2237,7 @@ function _actRowHtml(r) {
   if (r.count && _ACT_COUNT_LABEL[r.type]) {
     meta.push('<span>' + esc(t(_ACT_COUNT_LABEL[r.type], {n: r.count})) + '</span>');
   }
-  var moveWhy = r.outcome === 'mirror_moved' && r.move && _DL_MOVE_REASONS[r.move.reason];
+  var moveWhy = r.outcome === 'mirror_moved' && r.move && _dlMoveReasonKey(r.move.reason);
   if (moveWhy) {
     // Where it moved, in the reader's language (an older record has only its detail).
     meta.push('<span class="act-detail">' + tHtml('act_moved_between', {
@@ -7408,7 +7408,13 @@ var _dlRates = {};
 var _DL_RATE_SMOOTHING = 0.6;  // weight kept from the previous estimate
 var _DL_STALL_BPS = 1024;      // under this, no ETA: it would only grow
 // Why Zimi moved a download to another download mirror on its own (last_move.reason).
+// (library.py's AUTOMATIC_MOVE_REASONS is the other list of them)
 var _DL_MOVE_REASONS = { slow: 'dl_move_reason_slow', error: 'dl_move_reason_error', bad_piece: 'dl_move_reason_bad_piece' };
+// The i18n key for a move reason, or null for one this page does not know
+// (never what every object has, such as "constructor").
+function _dlMoveReasonKey(reason) {
+  return Object.prototype.hasOwnProperty.call(_DL_MOVE_REASONS, reason) ? _DL_MOVE_REASONS[reason] : null;
+}
 function _dlRecentRate(dl, now) {
   var prev = _dlRates[dl.id];
   var bytes = dl.downloaded_bytes || 0;
@@ -7756,7 +7762,7 @@ async function _refreshDownloadsInner(useCache) {
         // A move Zimi made on its own (slow, error, bad piece), until the
         // person moves the download themselves.
         var movedPill = '';
-        var moveWhy = dl.last_move && _DL_MOVE_REASONS[dl.last_move.reason];
+        var moveWhy = dl.last_move && _dlMoveReasonKey(dl.last_move.reason);
         if (dl.source !== 'bt' && moveWhy) {
           movedPill = '<span class="dl-source dl-source-moved" title="' +
               escAttr(t('dl_moved_from', {host: dl.last_move.from_host, reason: t(moveWhy)})) + '">' +

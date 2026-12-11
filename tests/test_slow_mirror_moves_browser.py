@@ -245,3 +245,104 @@ def test_the_activity_log_says_where_a_move_went_in_the_readers_language_and_sho
             assert not errors, errors
         finally:
             br.close()
+
+
+_REASON_SLOW = {"en": "slow", "ar": "بطيئة", "he": "איטית"}
+
+
+def _boxes_meet(a, b):
+    return a["left"] < b["right"] and b["left"] < a["right"] and a["top"] < b["bottom"] and b["top"] < a["bottom"]
+
+
+@pytest.mark.parametrize("lang", ["en", "ar", "he"])
+def test_a_move_between_long_hosts_wraps_inside_its_activity_row_and_the_verb_keeps_clear_of_the_time(
+    served, lang
+):
+    from playwright.sync_api import sync_playwright
+
+    from zimi import manage
+
+    base, _ = served
+    a = "ftpmirror.a-very-long-download-mirror-name.example.org:8443"
+    b = "another-download-mirror-with-a-long-hostname.example.net"
+    manage.record_activity(
+        "download", "LongHosts", outcome="mirror_moved", move={"reason": "slow", "from_host": a, "to_host": b}
+    )
+    with sync_playwright() as pw:
+        br = pw.chromium.launch()
+        try:
+            pg = br.new_context(viewport=PHONE, locale=lang, service_workers="block").new_page()
+            errors = []
+            pg.on("pageerror", lambda e: errors.append(str(e)))
+            pg.goto(base + "/?manage")
+            pg.locator('.manage-tab[data-tab="history"]').click()
+            row = pg.locator("#manage-history .act-row", has_text="LongHosts")
+            assert _shows(row, 15000), "the move is not in the activity log"
+            got = row.evaluate(
+                """row => {
+                  const box = el => { const r = el.getBoundingClientRect();
+                    return {left: r.left, right: r.right, top: r.top, bottom: r.bottom}; };
+                  const detail = row.querySelector('.act-detail');
+                  return {
+                    row: box(row),
+                    detail: box(detail),
+                    text: detail.innerText,
+                    verbLines: Array.from(row.querySelector('.act-verb').getClientRects()).map(r =>
+                      ({left: r.left, right: r.right, top: r.top, bottom: r.bottom})),
+                    time: box(row.querySelector('.act-time')),
+                  };
+                }"""
+            )
+            card, detail = got["row"], got["detail"]
+            # The whole line, the reason at its end too, is inside the card.
+            assert card["left"] - 0.5 <= detail["left"] and detail["right"] <= card["right"] + 0.5, got
+            assert detail["bottom"] <= card["bottom"] + 0.5, got
+            assert got["text"].rstrip().endswith("(" + _REASON_SLOW[lang] + ")"), got["text"]
+            assert a in got["text"] and b in got["text"], got["text"]
+            for line in got["verbLines"]:
+                assert not _boxes_meet(line, got["time"]), ("the verb runs over the time", got)
+            _no_sideways_scroll(pg)
+            assert not errors, errors
+        finally:
+            br.close()
+
+
+def test_a_journal_move_with_a_reason_zimi_does_not_know_still_shows_the_activity_log(served):
+    import json
+
+    from playwright.sync_api import sync_playwright
+
+    from zimi import manage
+
+    base, _ = served
+    now = time.time()
+    # As a journal from elsewhere could hold them: reasons that name what
+    # every JavaScript object has.
+    records = [
+        {"ts": now - 30, "type": "download", "actor": {"kind": "server", "name": None}, "subject": "Known",
+         "outcome": "mirror_moved", "detail": "slow: a -> b",
+         "move": {"reason": "slow", "from_host": "a.example", "to_host": "b.example"}},
+    ] + [
+        {"ts": now - 20 + i, "type": "download", "actor": {"kind": "server", "name": None}, "subject": "Odd " + reason,
+         "outcome": "mirror_moved", "detail": reason + ": c -> d",
+         "move": {"reason": reason, "from_host": "c.example", "to_host": "d.example"}}
+        for i, reason in enumerate(("constructor", "toString", "__proto__"))
+    ]
+    with open(manage._activity_path(), "w", encoding="utf-8") as f:
+        json.dump(records, f)
+    with sync_playwright() as pw:
+        br, pg, errors = _page(pw)
+        try:
+            pg.goto(base + "/?manage&lang=en")
+            pg.locator('.manage-tab[data-tab="history"]').click()
+            assert _shows(pg.locator("#manage-history .act-row", has_text="Known"), 15000), (
+                "the activity log did not show", errors
+            )
+            for reason in ("constructor", "toString", "__proto__"):
+                odd = pg.locator("#manage-history .act-row", has_text="Odd " + reason)
+                assert odd.count() == 1, reason
+                # Shown by its detail, as a record from before the move data.
+                assert odd.locator(".act-detail").inner_text() == reason + ": c -> d"
+            assert not errors, errors
+        finally:
+            br.close()

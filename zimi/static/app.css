@@ -2839,6 +2839,10 @@
      actually shrink so the wrap takes effect. */
   .act-row .ci-info { min-width: 0; }
   .act-row .ci-meta { white-space: normal; overflow-wrap: anywhere; }
+  /* A long verb wraps rather than run under the time beside it, and long
+     download mirror hosts wrap too, the reason after them in view. */
+  .act-row .ci-meta > .act-verb,
+  .act-row .ci-meta > .act-detail { white-space: normal; }
   .act-side { flex-direction: column; align-items: flex-end; gap: 4px; }
   .act-chip {
     font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 20px;

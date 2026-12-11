@@ -4927,7 +4927,8 @@ SLOW_REPROBE_SECONDS = 600.0
 # this long (an error or a bad piece may still move the download there).
 SLOW_RETURN_SECONDS = 1800.0
 # Why Zimi moves a download to another download mirror on its own (the row's
-# "Moved from" notice and the download activity log say which).
+# "Moved from" notice and the download activity log say which; manage.js's
+# _DL_MOVE_REASONS names the same ones).
 AUTOMATIC_MOVE_REASONS = ("slow", "error", "bad_piece")
 
 
