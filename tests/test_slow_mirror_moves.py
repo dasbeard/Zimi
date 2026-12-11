@@ -495,3 +495,12 @@ def test_a_queued_download_carries_last_move_too(download_mirrors):
     queued = _start(second)
     row = download_status(queued)
     assert row["queued"] and "last_move" in row and row["last_move"] is None, row
+
+
+def test_a_setting_the_config_directory_will_not_take_answers_a_plain_500(schedule_route, monkeypatch):
+    from zimi import p2p
+
+    monkeypatch.setattr(p2p, "set_pref", lambda *a, **k: False)
+    for field, value in (("move_off_slow_mirrors", False), ("download_kb", 100)):
+        status, body = schedule_route("POST", {field: value})
+        assert (status, body) == (500, {"error": "could not save setting (config dir not writable)"}), (field, body)
