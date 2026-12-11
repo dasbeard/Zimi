@@ -195,6 +195,27 @@ def test_a_move_the_person_asks_for_clears_the_notice_and_logs_nothing(download_
     assert len(_moves()) == 1, _moves()
 
 
+def test_a_pick_before_a_slow_move_is_made_calls_the_slow_move_off(download_mirrors):
+    mirrors = download_mirrors(countries=("us", "nl", "fr"), body=fake_zim(24))
+    us, nl, fr = mirrors.mirrors
+    us.chunk_delay = nl.chunk_delay = fr.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: active_hosts(download_status(dl_id)) == [us.host])
+    manage_post("/manage/pause", id=dl_id)
+    dl = lib._active_downloads[dl_id]
+    with lib._download_lock:  # the slow rule has asked for nl, as it does
+        dl["_move_to"], dl["_move_reason"] = nl.url, "slow"
+    # The person picks fr before the download makes that move.
+    assert lib._change_mirror(dl_id, fr.url) == ("moving", 200)
+    manage_post("/manage/resume", id=dl_id)
+    assert wait_for(lambda: fr.requests and fr.sent > 0), "never moved to fr"
+    assert download_status(dl_id)["last_move"] is None, "the person's pick was shown as a slow move"
+    fr.chunk_delay = 0
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert _moves() == []
+
+
 def _stays_unmoved(seconds, *dl_ids):
     """For `seconds`, no row of `dl_ids` says it moved."""
     deadline = time.time() + seconds
