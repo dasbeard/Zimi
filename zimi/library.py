@@ -2596,6 +2596,10 @@ def _change_mirror(dl_id, mirror, locked=None):
                 _wake_read(dl)
             elif dl.get("_fastest_probe"):
                 dl["_move_to"] = mirror  # its winner, after a pick meanwhile
+            elif dl.get("_slow_probe"):
+                # The slow-mirror rule's probe tests only the unmeasured: once
+                # it ends, Fastest tests them all and moves to its winner.
+                dl["_move_to"] = mirror
             else:
                 # The probe a download starts with is that test: its ranking
                 # decides, and a pick meanwhile is off.
@@ -5227,10 +5231,15 @@ def _slow_move_to(dl, url, measured, probe):
 
     if probe:
         dl["_slow_probe_after"] = time.monotonic() + SLOW_REPROBE_SECONDS
+        with _download_lock:
+            dl["_slow_probe"] = True  # Fastest pressed meanwhile is the person's move
         try:
             dl["mirrors"] = _rank_download_mirrors(dl)
         except Exception as e:
             log.debug("mirror probe failed for %s: %r", dl["filename"], e)
+        finally:
+            with _download_lock:
+                dl.pop("_slow_probe", None)
     now = time.monotonic()
     left_out = {
         url,
@@ -5486,7 +5495,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                             stint.end()  # a probe meanwhile is not reading
                         move_to = _slow_move_to(dl, url, measured, probe)
                         with _download_lock:
-                            if move_to and not dl.get("_move_to"):  # (a person's pick goes first)
+                            # (a person's pick goes first; a Lock ticked meanwhile keeps it here)
+                            if move_to and not dl.get("_move_to") and not dl.get("mirror_locked"):
                                 dl["_move_to"] = move_to
                                 dl["_move_reason"] = "slow"
                         if dl.get("_move_to"):

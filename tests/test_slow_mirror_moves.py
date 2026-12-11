@@ -384,6 +384,63 @@ def test_with_no_download_mirror_meaningfully_faster_it_stays_and_does_not_probe
     assert _moves() == []
 
 
+
+def _held_in_the_rules_probe(download_mirrors, monkeypatch):
+    """A download on us (expected at 10 MB/s, serving 80 KB/s) whose slow
+    rule is probing fr, the one download mirror not yet measured, and is held
+    there until the test lets fr answer. Returns (mirrors, dl_id)."""
+    monkeypatch.setattr(mirrorrank, "PROBE_MIN_BYTES_LEFT", 0)
+    mirrors = download_mirrors(countries=("us", "nl", "fr"), body=fake_zim(48))
+    us, nl, fr = mirrors.mirrors
+    now = time.time()
+    _estimates(**{us.host: (10 * MB, now), nl.host: (600 * 1024, now)})
+    fr.fail_first = 1  # refuses the probe at the start: still not measured
+    fr.stall_after = 0  # and says nothing to the slow rule's probe
+    us.chunk_delay = CRAWL
+    nl.chunk_delay = SLOW
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: len(fr.requests) == 2 and download_status(dl_id)["probing"]), fr.requests
+    return mirrors, dl_id
+
+
+def _let_fr_answer(fr):
+    fr.chunk_delay = 0.02  # about 800 KB/s: the fastest
+    fr.stall_after = None
+
+
+def test_fastest_pressed_during_the_slow_rules_probe_is_the_persons_move(download_mirrors, monkeypatch):
+    mirrors, dl_id = _held_in_the_rules_probe(download_mirrors, monkeypatch)
+    us, nl, fr = mirrors.mirrors
+    assert lib._change_mirror(dl_id, "fastest") == ("moving", 200)
+    _let_fr_answer(fr)
+    # Every download mirror is timed again, as for any Fastest.
+    assert wait_for(lambda: (_probes(us), _probes(nl), _probes(fr)) == (1, 1, 3), timeout=20), (
+        us.requests,
+        nl.requests,
+        fr.requests,
+    )
+    assert wait_for(lambda: active_hosts(download_status(dl_id)) == [fr.host], timeout=20), "never moved to fr"
+    assert download_status(dl_id)["last_move"] is None, "a move the person asked for was shown as Zimi's"
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert _moves() == []
+
+
+def test_lock_ticked_during_the_slow_rules_probe_keeps_the_download_where_it_is(download_mirrors, monkeypatch):
+    mirrors, dl_id = _held_in_the_rules_probe(download_mirrors, monkeypatch)
+    us, nl, fr = mirrors.mirrors
+    assert lib._change_mirror(dl_id, None, locked=True) == ("moving", 200)  # Lock alone
+    _let_fr_answer(fr)
+    assert wait_for(lambda: not download_status(dl_id)["probing"], timeout=20)
+    _stays_unmoved(1.5, dl_id)
+    assert active_hosts(download_status(dl_id)) == [us.host]
+    us.chunk_delay = 0
+    row = _finish(dl_id)
+    assert row["last_move"] is None
+    assert _finished_bytes(mirrors) == mirrors.body
+    assert _moves() == []
+
+
 @pytest.mark.parametrize("measured", ["over a day ago", "never"])
 def test_a_stale_speed_estimate_is_still_the_expected_speed_and_none_means_no_rule(download_mirrors, measured):
     mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(32))
