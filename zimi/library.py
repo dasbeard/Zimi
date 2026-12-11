@@ -1454,11 +1454,13 @@ def _write_pending_downloads(also=()):
 
     items = []
     here = set()
+    kept = []  # the downloads saved
     for dl in list(_active_downloads.values()) + list(_download_queue):
         here.add(dl.get("filename"))
         # NOMAD owns a job it was handed: it keeps going across our restarts.
         if dl.get("done") or dl.get("cancelled") or dl.get("_source") == "nomad":
             continue
+        kept.append(dl)
         items.append(
             {
                 # The .meta4 URL re-resolves fresh mirrors on resume
@@ -1504,7 +1506,11 @@ def _write_pending_downloads(also=()):
     saved = {"pending": items}
     if _pending_file == _BESIDE and _beside_run.over is not None:
         saved["over"] = _beside_run.over
-    return _srv._atomic_write_json(_pending_downloads_path(), saved)
+    written = _srv._atomic_write_json(_pending_downloads_path(), saved)
+    if written:
+        for dl, item in zip(kept, items):  # (the downloads saved come first)
+            dl["_verified_saved"] = item["verified_bytes"]  # what a restart now trusts
+    return written
 
 
 def _save_pending_downloads():
@@ -4898,8 +4904,12 @@ PAUSE_SURVIVED_BYTES = 8 * 1024 * 1024
 PAUSE_SURVIVED_BUFFERS = 2
 
 # How often a running download saves how far its piece checks have got, for
-# a restart to trust. Not after every piece: the file is rewritten whole.
-VERIFIED_SAVE_SECONDS = 30.0
+# a restart to trust: every VERIFIED_SAVE_SECONDS, or sooner once this many
+# more bytes are verified, so a restart after a kill checks again at most
+# about that much (a fraction of a second of hashing). Not after every piece:
+# the file is rewritten whole.
+VERIFIED_SAVE_SECONDS = 10.0
+VERIFIED_SAVE_BYTES = 128 * 1024 * 1024
 
 # What _download_from_url says when it left its download mirror for a mirror
 # move the person asked for, rather than for anything that mirror did.
@@ -5515,7 +5525,8 @@ def _download_from_url(dl, url, tmp_dest, asked_again=False, others_left=False):
                         # download mirror sent it, whoever sent the start.
                         dl["_tail_from"] = None
                     dl["_verified_bytes"] = check.verified
-                    if time.monotonic() >= next_save:
+                    unsaved = check.verified - (dl.get("_verified_saved") or 0)
+                    if time.monotonic() >= next_save or unsaved >= VERIFIED_SAVE_BYTES:
                         next_save = time.monotonic() + VERIFIED_SAVE_SECONDS
                         _save_pending_downloads()
                 if bad_piece is not None:

@@ -1009,3 +1009,25 @@ def test_a_mirror_dropped_for_a_bad_piece_is_not_asked_again_after_a_restart(dow
     assert us.requests == [], "a dropped mirror was asked again after the restart"
     assert _states(row)[us.host] == ("dropped", "bad_piece")
     assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_after_a_kill_the_restart_checks_again_at_most_the_bytes_verified_since_the_last_save(
+    download_mirrors, monkeypatch
+):
+    every = 4 * PIECE
+    monkeypatch.setattr(lib, "VERIFIED_SAVE_BYTES", every, raising=False)
+    mirrors = download_mirrors(countries=("us",), body=fake_zim(n_pieces=48))
+    (us,) = mirrors.mirrors
+    us.chunk_delay = 0.02
+    dl_id = _start(mirrors)
+    assert wait_for(lambda: download_status(dl_id)["downloaded_bytes"] >= 20 * PIECE), "never ran"
+    record, have, resumed = _killed_and_restarted(mirrors, dl_id)
+    trusted = record["verified_bytes"] or 0
+    # Saved every 4 pieces verified: what the restart checks again (from the
+    # saved point to the end of the partial) is under that, plus the piece
+    # still arriving and a chunk or two read meanwhile.
+    assert have - trusted < every + 2 * PIECE, (have, trusted)
+    us.chunk_delay = 0
+    row = _finish(resumed)
+    assert row["error"] is None, row["error"]
+    assert _finished_bytes(mirrors) == mirrors.body
