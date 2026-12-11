@@ -4919,6 +4919,9 @@ SLOW_WINDOW_SECONDS = 120.0
 SLOW_FRACTION = 0.25
 SLOW_FASTER_BY = 1.5
 SLOW_REPROBE_SECONDS = 600.0
+# A download mirror left for slowness is not moved back to for slowness for
+# this long (an error or a bad piece may still move the download there).
+SLOW_RETURN_SECONDS = 1800.0
 
 
 def _wait_while_paused(dl):
@@ -5228,12 +5231,27 @@ def _slow_move_to(dl, url, measured, probe):
             dl["mirrors"] = _rank_download_mirrors(dl)
         except Exception as e:
             log.debug("mirror probe failed for %s: %r", dl["filename"], e)
-    left_out = {url, *dl.get("_mirror_failed", ()), *dl.get("_mirror_dropped", ())}
+    now = time.monotonic()
+    left_out = {
+        url,
+        *dl.get("_mirror_failed", ()),
+        *dl.get("_mirror_dropped", ()),
+        *(u for u, until in dl.get("_left_as_slow", {}).items() if now < until),
+    }
     known = mirrorrank.fresh_estimates([u for u in dl.get("mirrors", ()) if u not in left_out], dl.get("_probed"))
     best = max(known, key=lambda u: known[u].bps, default=None)
     if best and known[best].bps >= SLOW_FASTER_BY * measured:
         return best
     return None
+
+
+def _left_as_slow(dl, url):
+    """The download left `url`'s download mirror for slowness: what its own
+    probe measured of it no longer counts (the speed estimate, with the slow
+    measurement in it, ranks it), and the rule does not move back to it for
+    SLOW_RETURN_SECONDS."""
+    dl.get("_probed", {}).pop(url, None)
+    dl.setdefault("_left_as_slow", {})[url] = time.monotonic() + SLOW_RETURN_SECONDS
 
 
 def _note_move(dl, leaving, to, reason):
@@ -5879,6 +5897,8 @@ def _download_thread(dl):
                 _end_cancelled(dl)
                 return
             if why and leaving != mirror_url:
+                if why == "slow":
+                    _left_as_slow(dl, leaving)
                 _note_move(dl, leaving, mirror_url, why)
             leaving = mirror_url
             tries += 1

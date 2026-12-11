@@ -410,6 +410,69 @@ def test_a_stale_speed_estimate_is_still_the_expected_speed_and_none_means_no_ru
     assert _finished_bytes(mirrors) == mirrors.body
 
 
+
+# ── leaving a slow download mirror for good ──
+
+
+def _probed(**by_url):
+    """A download's own probe results as a restart finds them: {url: bps}, just measured."""
+    return {url: {"bps": bps, "measured_at": time.time() - 60} for url, bps in by_url.items()}
+
+
+def test_a_link_slow_on_every_download_mirror_moves_once_then_stays(download_mirrors, monkeypatch):
+    monkeypatch.setattr(lib, "SLOW_RETURN_SECONDS", 1.5, raising=False)  # 30 minutes, made 1.5 s
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(48))
+    us, nl = mirrors.mirrors
+    # Its own probe found both fast; the link is now slow to either of them.
+    us.chunk_delay = nl.chunk_delay = CRAWL
+    dl_id = restart_with_partial(
+        mirrors, mirrors.body[:PIECE], probed=_probed(**{us.url: 10 * MB, nl.url: 9 * MB})
+    )
+    move = _moved(dl_id)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    # Windows go by, and the move back would be allowed again: what its probe
+    # once said of us no longer counts, so it stays.
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        assert len(_moves()) == 1, _moves()
+        assert active_hosts(download_status(dl_id)) == [nl.host]
+        time.sleep(0.2)
+    us.chunk_delay = nl.chunk_delay = 0
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
+
+def test_a_download_mirror_left_as_slow_is_not_moved_back_to_for_slowness_until_a_while_after(
+    download_mirrors, monkeypatch
+):
+    monkeypatch.setattr(lib, "SLOW_RETURN_SECONDS", 4.0, raising=False)  # 30 minutes, made 4 s
+    mirrors = download_mirrors(countries=("us", "nl"), body=fake_zim(64))
+    us, nl = mirrors.mirrors
+    now = time.time()
+    # Both expected to be fast; the link is slow to either.
+    _estimates(**{us.host: (10 * MB, now), nl.host: (9 * MB, now)})
+    us.chunk_delay = nl.chunk_delay = CRAWL
+    dl_id = _start(mirrors)
+    move = _moved(dl_id)
+    assert (move["from_host"], move["to_host"], move["reason"]) == (us.host, nl.host, "slow"), move
+    left_at = time.monotonic()
+    # nl is slow too, window after window, and us is still expected at
+    # 10 MB/s: no move back while it waits.
+    while time.monotonic() < left_at + 2.5:
+        assert active_hosts(download_status(dl_id)) == [nl.host], "moved back too soon"
+        time.sleep(0.1)
+    assert len(_moves()) == 1, _moves()
+    # After the wait, us may be moved back to.
+    assert wait_for(lambda: len(_moves()) == 2, timeout=20), _moves()
+    assert time.monotonic() - left_at >= 4.0
+    back = download_status(dl_id)["last_move"]
+    assert (back["from_host"], back["to_host"], back["reason"]) == (nl.host, us.host, "slow"), back
+    us.chunk_delay = nl.chunk_delay = 0
+    _finish(dl_id)
+    assert _finished_bytes(mirrors) == mirrors.body
+
+
 # ── the setting, through /manage/download-schedule on a real server ──
 
 
