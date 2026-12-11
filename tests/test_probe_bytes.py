@@ -317,3 +317,52 @@ def test_a_download_paused_and_resumed_in_its_probe_starts_from_piece_1(download
     assert nl.requests[-1] == _FROM_PIECE_1, nl.requests
     assert [r for r in nl.requests if r != _PROBE] == [_FROM_PIECE_1], nl.requests
     assert _finished_bytes(mirrors) == mirrors.body
+
+
+def test_a_probe_piece_of_a_cancelled_download_never_overwrites_the_partial_of_its_download_again(
+    download_mirrors, monkeypatch
+):
+    import threading
+
+    import zimi.server as srv
+    from download_mirrors_fixture import manage_post
+
+    mirrors = download_mirrors(countries=("us", "nl"))
+    us, nl = mirrors.mirrors
+    # The cancelled download's probe returns only once the download asked
+    # for again has bytes of its own on disk, and is paused.
+    real = mirrorrank.rank
+    first_probe_back = threading.Event()
+    go_on = threading.Event()
+
+    def rank(*a, **k):
+        ranked = real(*a, **k)
+        if not first_probe_back.is_set():
+            first_probe_back.set()
+            go_on.wait(30)
+        return ranked
+
+    monkeypatch.setattr(mirrorrank, "rank", rank)
+    first = _held_in_its_probe(mirrors)
+    nl.stall_after = None  # nl's piece 0 comes whole
+    assert wait_for(lambda: nl.sent == PIECE), "nl never sent piece 0"
+    manage_post("/manage/cancel", id=first)
+    assert wait_for(first_probe_back.is_set), "the cancelled probe never ended"
+    us.stall_after = None
+    us.chunk_delay = nl.chunk_delay = SLOW
+    again = _start(mirrors)
+    assert again != first
+    assert wait_for(lambda: download_status(again)["downloaded_bytes"] >= 3 * PIECE), "never ran"
+    manage_post("/manage/pause", id=again)
+    tmp = os.path.join(srv.ZIM_DIR, mirrors.filename + ".tmp")
+    assert wait_for(lambda: download_status(again)["downloaded_bytes"] == os.path.getsize(tmp)), "never paused"
+    with open(tmp, "rb") as f:
+        before = f.read()
+    go_on.set()
+    assert wait_for(lambda: download_status(first)["done"]), "the cancelled download never ended"
+    with open(tmp, "rb") as f:
+        assert f.read() == before, "the cancelled download wrote over the partial"
+    us.chunk_delay = nl.chunk_delay = 0
+    manage_post("/manage/resume", id=again)
+    _finish(again)
+    assert _finished_bytes(mirrors) == mirrors.body
